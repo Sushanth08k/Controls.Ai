@@ -80,3 +80,8 @@ ehthumbs.db
 desktop.ini
 .DS_Store
 ._*
+
+
+# claude setup
+.mcp.json
+CLAUDE.md

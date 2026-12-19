@@ -7,6 +7,7 @@ import {
   CheckSquare,
   Shield,
   History,
+  FlaskConical,
   LogOut,
 } from 'lucide-react';
 import { UserSessionDTO } from '../types';
@@ -30,6 +31,7 @@ export const Navigation: React.FC<NavigationProps> = ({
     { to: '/policies', label: 'Policies', icon: FileText },
     { to: '/controls', label: 'Controls', icon: Shield },
     { to: '/runs', label: 'Control Runs', icon: PlayCircle },
+    { to: '/test-controls', label: 'Test Controls', icon: FlaskConical },
     {
       to: '/approvals',
       label: 'Approvals',

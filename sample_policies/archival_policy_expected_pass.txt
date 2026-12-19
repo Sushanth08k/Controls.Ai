@@ -1,0 +1,20 @@
+GLOBAL BANKING CORPORATION - TRANSACTION RECORD RETENTION & ARCHIVAL POLICY v3.0
+
+POLICY 1: Transaction Data Archival Policy
+Source table: source_transactions
+Destination table: archive_transactions (sqlite:///bank_archive.db)
+date field: transaction_date
+
+Rule 1:
+Operation: ARCHIVE
+transaction records older than five years must be transferred to immutable archival storage and removed from the primary transaction store.
+
+Rule 2:
+Operation: EXCLUDE
+Condition: legal_hold equals true
+Records subject to an active legal hold are strictly exempt from archival or cleanup and must remain in the source table.
+
+GLOBAL REQUIREMENTS:
+1. Records within the five-year retention period must remain in the primary transaction store.
+2. Every archived record must carry a SHA-256 verification hash that matches its archived values.
+3. Archived records must not remain duplicated in the source table after archival is complete.

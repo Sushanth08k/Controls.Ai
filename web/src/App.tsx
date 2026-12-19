@@ -7,6 +7,7 @@ import { ApprovalsPage } from './features/approvals/ApprovalsPage';
 import { RunsPage } from './features/runs/RunsPage';
 import { FindingsPage } from './features/findings/FindingsPage';
 import { AuditTrailPage } from './features/audit/AuditTrailPage';
+import { TestControlPage } from './features/testing/TestControlPage';
 import { AuthPage } from './features/auth/AuthPage';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import { ControlDefinitionDTO, FindingDTO, GateItemDTO, RunItemDTO, UserSessionDTO } from './types';
@@ -121,6 +122,10 @@ const AppLayout: React.FC<AppLayoutProps> = ({
                   onRefresh={loadData}
                 />
               }
+            />
+            <Route
+              path="/test-controls"
+              element={<TestControlPage controls={controls} currentUser={currentUser} />}
             />
             <Route path="/findings" element={<FindingsPage findings={findings} controls={controls} />} />
             <Route path="/evidence" element={<FindingsPage findings={findings} controls={controls} />} />

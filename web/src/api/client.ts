@@ -568,3 +568,77 @@ export async function reseedVulnerabilityData(): Promise<any> {
 
 
 
+
+// ---------------------------------------------------------------------------
+// Test Controls (evaluate-only): extract rules from a policy, then test existing data.
+// No archival, purge, ticketing or remediation actions are executed by these endpoints.
+// ---------------------------------------------------------------------------
+
+export type TestCheckStatus = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+
+export interface TestDatasetOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export async function fetchTestDatasets(controlId: string): Promise<{ default: string; datasets: TestDatasetOption[] }> {
+  const res = await fetch(`${API_BASE}/test_control/datasets/${encodeURIComponent(controlId)}`);
+  if (!res.ok) throw new Error(`Failed to load data sources: ${res.statusText}`);
+  return res.json();
+}
+
+export async function extractTestControlRules(payload: {
+  control_id: string;
+  policy_id?: string | null;
+  document_text?: string | null;
+  filename?: string | null;
+}): Promise<any> {
+  const res = await fetch(`${API_BASE}/test_control/extract`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Rule extraction failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function evaluateTestControl(
+  payload: {
+    control_id: string;
+    control_definition: any;
+    policy?: any;
+    dataset: string;
+    as_of?: string | null;
+    tested_by?: string | null;
+  },
+  userEmail?: string
+): Promise<any> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (userEmail) headers['X-User-Email'] = userEmail;
+  const res = await fetch(`${API_BASE}/test_control/evaluate`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || `Evaluation failed (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchTestReports(): Promise<any[]> {
+  const res = await fetch(`${API_BASE}/test_control/reports`);
+  if (!res.ok) throw new Error(`Failed to load test reports: ${res.statusText}`);
+  return res.json();
+}
+
+export async function fetchTestReport(reportId: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/test_control/reports/${encodeURIComponent(reportId)}`);
+  if (!res.ok) throw new Error(`Failed to load test report: ${res.statusText}`);
+  return res.json();
+}
