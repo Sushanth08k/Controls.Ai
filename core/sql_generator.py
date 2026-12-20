@@ -347,8 +347,8 @@ def compile_vuln_sql(
 ) -> dict[str, Any]:
     """Compile deterministic, parameterized SQL for vulnerability remediation controls.
     All policy values are bound parameters (:sla_critical, :sla_high, :sla_medium, :sla_low, :sla_kev, :exception_max_days, :as_of).
-    Returns dict with q1_sla_breach, q2_ticket_coverage, q3_exception_governance,
-    ticket_insert, apply_exception_update, apply_escalation_update, and params.
+    Returns dict with q1_sla_breach, q2_ticket_coverage, q3_exception_governance and params.
+    Read-only: the vulnerability run executes no INSERT/UPDATE (no tickets, exception approvals or escalations).
     """
     if isinstance(rules, list):
         r_dict: dict[str, Any] = {}
@@ -406,18 +406,12 @@ def compile_vuln_sql(
                 SQL_Q1_SLA_BREACH,
                 SQL_Q2_TICKET_COVERAGE,
                 SQL_Q4_EXCEPTION_GOVERNANCE,
-                SQL_TICKETING_INSERT,
-                SQL_APPLY_APPROVE_EXCEPTION,
-                SQL_APPLY_ESCALATE_TICKET,
             )
             return {
                 "q1_sla_breach": SQL_Q1_SLA_BREACH,
                 "q2_ticket_coverage": SQL_Q2_TICKET_COVERAGE,
                 "q3_exception_governance": SQL_Q4_EXCEPTION_GOVERNANCE,
                 "q4_exception_governance": SQL_Q4_EXCEPTION_GOVERNANCE,
-                "ticket_insert": SQL_TICKETING_INSERT,
-                "apply_exception_update": SQL_APPLY_APPROVE_EXCEPTION,
-                "apply_escalation_update": SQL_APPLY_ESCALATE_TICKET,
                 "params": params,
             }
 
@@ -525,35 +519,11 @@ WHERE a.in_scope = 1
   )
 ORDER BY e.exception_id ASC;""".strip()
 
-    ticket_insert = """INSERT INTO vuln_tickets (
-    ticket_id, finding_id, assignee, created_at, created_by, due_date, status, run_id
-)
-SELECT
-    :ticket_id, :finding_id, :assignee, :created_at, :created_by, :due_date, 'OPEN', :run_id
-WHERE NOT EXISTS (
-    SELECT 1 FROM vuln_tickets WHERE finding_id = :finding_id
-);""".strip()
-
-    apply_exception_update = """UPDATE vuln_exceptions
-SET status = 'APPROVED',
-    approved_by = :approved_by,
-    approved_at = :approved_at
-WHERE exception_id = :exception_id
-  AND status = 'PENDING_APPROVAL';""".strip()
-
-    apply_escalation_update = """UPDATE vuln_tickets
-SET escalated_at = :escalated_at,
-    escalated_to = :escalated_to
-WHERE ticket_id = :ticket_id;""".strip()
-
     return {
         "q1_sla_breach": q1_sla_breach,
         "q2_ticket_coverage": q2_ticket_coverage,
         "q3_exception_governance": q3_exception_governance,
         "q4_exception_governance": q3_exception_governance,
-        "ticket_insert": ticket_insert,
-        "apply_exception_update": apply_exception_update,
-        "apply_escalation_update": apply_escalation_update,
         "params": params,
     }
 

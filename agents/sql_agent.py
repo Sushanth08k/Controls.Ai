@@ -280,7 +280,7 @@ REQUIREMENTS:
     ) -> dict[str, Any]:
         """Synthesize vulnerability management SQL queries (Q1-Q4) using LangChain LCEL Gemini
         with silent query validation, quota cooldown, and deterministic compiler fallback.
-        ticket_insert and UPDATE statements ALWAYS come from the compiler.
+        Only SELECT queries are produced: the run raises no tickets and applies no exception approvals or escalations.
         """
         global _QUOTA_EXHAUSTED_UNTIL
         as_of_val: str = as_of.isoformat() if isinstance(as_of, datetime.date) else (as_of or "2026-10-06")
@@ -415,17 +415,14 @@ REQUIREMENTS:
             "q2_ticket_coverage": q2_sql,
             "q3_exception_governance": q3_sql,
             "q4_exception_governance": q3_sql,
-            "ticket_insert": compiled["ticket_insert"],
-            "apply_exception_update": compiled["apply_exception_update"],
-            "apply_escalation_update": compiled["apply_escalation_update"],
             "params": compiled["params"],
             "agent": "ComplianceSQLAgent",
             "generator": "ComplianceSQLAgent",
             "schema_used": schema_ddl,
             # Compatibility aliases
             "selection_sql": q1_sql,
-            "archival_sql": compiled["ticket_insert"],
-            "cleanup_sql": compiled["apply_exception_update"],
+            "archival_sql": "",
+            "cleanup_sql": "",
         }
 
     def _validate_vuln_query(

@@ -89,13 +89,13 @@ export function getControlObjective(controlId: string, title?: string, fallback?
  */
 export function formatGateTitle(nameOrType?: string | null, controlId?: string | null): string {
   if (!nameOrType) {
-    if (controlId?.toLowerCase().includes('vuln')) return 'Vulnerability Remediation Sign-off';
+    if (controlId?.toLowerCase().includes('vuln')) return 'Vulnerability Control Sign-off';
     if (controlId?.toLowerCase().includes('arch')) return 'Archival Sign-off';
     return 'Approval Sign-off';
   }
   const clean = nameOrType.trim().toLowerCase();
   if (clean === 'vuln_approval' || clean === 'finding_signoff') {
-    return 'Vulnerability Remediation Sign-off';
+    return 'Vulnerability Control Sign-off';
   }
   if (clean === 'archive_signoff' || clean === 'archival_signoff' || clean === 'operator_signoff') {
     return 'Archival Sign-off';

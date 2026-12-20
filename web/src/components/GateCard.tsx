@@ -9,7 +9,6 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
-  AlertTriangle,
   Clock,
   FileText,
   ShieldCheck,
@@ -45,7 +44,7 @@ export const GateCard: React.FC<GateCardProps> = ({
 
   const defaultResumeLabel =
     gate.gate_type === 'vuln_approval' || gate.control_id.toLowerCase().includes('vuln')
-      ? 'Resume Run (Apply Outcomes)'
+      ? 'Resume Run (Finalize Result)'
       : 'Resume Run (Step 5)';
   const activeResumeLabel = resumeLabel || defaultResumeLabel;
 
@@ -74,15 +73,13 @@ export const GateCard: React.FC<GateCardProps> = ({
   const payload = gate.payload || {};
   const payloadSummary = gate.payload_summary || {};
 
-  const exceptionsList: any[] =
-    payload.exceptions || payloadSummary.exceptions || gate.exceptions || [];
-  const escalationsList: any[] =
-    payload.escalations || payloadSummary.escalations || gate.escalations || [];
-
-  const exceptionsCount =
-    exceptionsList.length || payloadSummary.exceptions_count || 0;
-  const escalationsCount =
-    escalationsList.length || payloadSummary.escalations_count || 0;
+  // Vulnerability gates are a sign-off on the read-only review result (no data changes on approval)
+  const vulnSummary: any = payload.summary || payloadSummary || {};
+  const vulnSlaRows: any[] = payload.sla_breaches || [];
+  const vulnTicketRows: any[] = payload.ticket_issues || [];
+  const vulnExceptionRows: any[] = payload.exception_defects || [];
+  const vulnTotalIssues: number = vulnSummary.total_issues ?? 0;
+  const vulnReviewResult: string = vulnSummary.review_result || (vulnTotalIssues > 0 ? 'FAIL' : 'PASS');
 
   // Dynamic scope and record metrics (no hardcoded numbers)
   const evaluatedCount =
@@ -159,17 +156,17 @@ export const GateCard: React.FC<GateCardProps> = ({
           },
           {
             step_id: 'step-vuln-2',
-            step_name: 'Multi-Target Scan & Jira Inventory Reconciliation',
+            step_name: 'Read-only Review Queries (SLA, Ticket Coverage, Exceptions)',
             status: 'COMPLETED',
-            records_processed: 12,
-            metadata: { note: 'Scanned production databases and reconciled live ticketing status' },
+            records_processed: vulnTotalIssues,
+            metadata: { note: 'Evaluated existing vulnerability, ticket and exception data without changing it' },
           },
           {
             step_id: 'step-vuln-3',
-            step_name: 'Defect Isolation & Candidate Formulation',
+            step_name: 'Review Result Prepared for Sign-off',
             status: 'COMPLETED',
-            records_processed: 4,
-            metadata: { note: `Formulated ${exceptionsCount} exception candidate and ${escalationsCount} managerial escalation candidate(s)` },
+            records_processed: vulnTotalIssues,
+            metadata: { note: `Review result ${vulnReviewResult}: ${vulnTotalIssues} issue(s) found` },
           },
         ]
       : [
@@ -239,7 +236,7 @@ export const GateCard: React.FC<GateCardProps> = ({
               {isArchivalControl
                 ? 'Approval Request: Authorize Step 5 Source Purge'
                 : isVulnControl
-                ? 'Approval Request: Sign off on SLA Exceptions & Managerial Escalations'
+                ? 'Approval Request: Sign off on Vulnerability Control Review Result'
                 : 'Approval Request: Authorize Control Progression'}
             </div>
             <p className="text-slate-600 leading-relaxed">
@@ -260,20 +257,12 @@ export const GateCard: React.FC<GateCardProps> = ({
                 </>
               ) : isVulnControl ? (
                 <>
-                  The executor audited vulnerability remediation compliance against policy SLAs.
-                  Approver sign-off is required to grant{' '}
-                  <span className="font-semibold text-slate-800">
-                    {exceptionsCount} policy exception(s)
+                  The executor reviewed existing vulnerability data against the policy. Review result:{' '}
+                  <span className={`font-semibold ${vulnReviewResult === 'PASS' ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    {vulnReviewResult}
                   </span>{' '}
-                  and trigger immediate managerial escalation to{' '}
-                  <code className="px-1 py-0.5 rounded bg-slate-200 text-slate-800 font-mono text-[11px]">
-                    ciso_direct
-                  </code>{' '}
-                  for{' '}
-                  <span className="font-semibold text-slate-800">
-                    {escalationsCount} overdue ticket(s)
-                  </span>
-                  .
+                  ({vulnTotalIssues} issue(s)). Approving records sign-off on this result only: no tickets,
+                  exception approvals or escalations are executed.
                 </>
               ) : (
                 'Review the executor-completed pipeline steps and sign off to proceed.'
@@ -317,7 +306,7 @@ export const GateCard: React.FC<GateCardProps> = ({
               }`}
             >
               {isVulnControl
-                ? `Pending Items (${exceptionsCount + escalationsCount})`
+                ? `Review Findings (${vulnTotalIssues})`
                 : 'Archival Scope & Verification'}
             </button>
             <button
@@ -370,159 +359,107 @@ export const GateCard: React.FC<GateCardProps> = ({
             {/* TAB 1: ITEMS BREAKDOWN */}
             {activeTab === 'items' && (
               <div className="space-y-3">
-                {/* Vulnerability Items: Exact Exceptions & Escalations */}
+                {/* Vulnerability Items: read-only review findings being signed off */}
                 {isVulnControl && (
                   <div className="space-y-3">
-                    {/* Exceptions List */}
-                    <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                          Requested Exceptions ({exceptionsCount})
-                        </span>
-                        <span className="text-[11px] text-slate-500">
-                          Requires approver authorization to extend SLA
-                        </span>
-                      </div>
-
-                      {exceptionsList.length === 0 ? (
-                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">
-                          No exceptions in this payload.
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                      {[
+                        ['SLA Breaches', vulnSummary.sla_breaches ?? 0],
+                        ['Untracked Findings', vulnSummary.untracked_findings ?? 0],
+                        ['Defective Tickets', vulnSummary.defective_tickets ?? 0],
+                        ['Exception Defects', vulnSummary.exception_defects ?? 0],
+                      ].map(([label, val]) => (
+                        <div key={label as string} className="p-2.5 rounded-lg border border-slate-200 bg-slate-50">
+                          <span className="text-[11px] text-slate-500 block">{label}</span>
+                          <span className="font-mono text-sm font-bold text-slate-900">{val}</span>
                         </div>
+                      ))}
+                    </div>
+                    <div>
+                      <div className="text-xs font-semibold text-slate-800 mb-1.5">SLA Breaches ({vulnSlaRows.length})</div>
+                      {vulnSlaRows.length === 0 ? (
+                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">None.</div>
                       ) : (
-                        <div className="space-y-2">
-                          {exceptionsList.map((exc, idx) => (
-                            <div
-                              key={exc.exception_id || idx}
-                              className="p-3 rounded-lg border border-slate-200 bg-slate-50/60 text-xs space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono font-bold text-slate-900 bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                                    {exc.exception_id}
-                                  </span>
-                                  <span className="font-semibold text-slate-700">
-                                    {exc.finding_id}
-                                  </span>
-                                  {exc.cve_id && (
-                                    <span className="text-slate-500 font-mono text-[11px]">
-                                      • {exc.cve_id}
-                                    </span>
-                                  )}
-                                </div>
-                                <span
-                                  className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border ${
-                                    exc.severity === 'CRITICAL'
-                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                      : 'bg-amber-50 text-amber-700 border-amber-200'
-                                  }`}
-                                >
-                                  {exc.severity || 'HIGH'}
-                                </span>
-                              </div>
-
-                              <div className="text-slate-700">
-                                <span className="font-medium text-slate-900">Justification: </span>
-                                {exc.justification || 'No justification provided.'}
-                              </div>
-
-                              {exc.compensating_control && (
-                                <div className="text-slate-600 text-[11px]">
-                                  <span className="font-medium text-slate-800">
-                                    Compensating Control:{' '}
-                                  </span>
-                                  {exc.compensating_control}
-                                </div>
-                              )}
-
-                              <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-200">
-                                <span>Requested by: <span className="font-mono text-slate-700">{exc.requested_by || 'sec_ops'}</span></span>
-                                <span>Expires: <span className="font-mono text-slate-700">{exc.expires_at || 'Next Review'}</span></span>
-                              </div>
-                            </div>
-                          ))}
+                        <div className="overflow-x-auto rounded-lg border border-slate-200">
+                          <table className="w-full text-[11px]">
+                            <thead className="bg-slate-50 text-slate-500">
+                              <tr>
+                                <th className="p-2 text-left font-semibold">Finding</th>
+                                <th className="p-2 text-left font-semibold">CVE</th>
+                                <th className="p-2 text-left font-semibold">Severity</th>
+                                <th className="p-2 text-left font-semibold">Overdue (d)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {vulnSlaRows.map((r: any, idx: number) => (
+                                <tr key={idx}>
+                                  <td className="p-2 font-mono text-slate-800">{r.vulnerability_id ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.cve_id ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.severity ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.overdue_days ?? '-'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
                         </div>
                       )}
                     </div>
-
-                    {/* Escalations List */}
                     <div>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
-                          <Clock className="w-3.5 h-3.5 text-rose-600" />
-                          Overdue Escalations ({escalationsCount})
-                        </span>
-                        <span className="text-[11px] text-slate-500">
-                          Tickets past remediation SLA routing to Manager
-                        </span>
-                      </div>
-
-                      {escalationsList.length === 0 ? (
-                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">
-                          No escalations in this payload.
-                        </div>
+                      <div className="text-xs font-semibold text-slate-800 mb-1.5">Ticket Coverage Issues ({vulnTicketRows.length})</div>
+                      {vulnTicketRows.length === 0 ? (
+                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">None.</div>
                       ) : (
-                        <div className="space-y-2">
-                          {escalationsList.map((esc, idx) => (
-                            <div
-                              key={esc.ticket_id || idx}
-                              className="p-3 rounded-lg border border-slate-200 bg-slate-50/60 text-xs space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono font-bold text-slate-900 bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                                    {esc.ticket_id}
-                                  </span>
-                                  <span className="font-semibold text-slate-700">
-                                    {esc.finding_id}
-                                  </span>
-                                  {esc.cve_id && (
-                                    <span className="text-slate-500 font-mono text-[11px]">
-                                      • {esc.cve_id}
-                                    </span>
-                                  )}
-                                </div>
-                                <span
-                                  className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded border ${
-                                    esc.severity === 'CRITICAL'
-                                      ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                      : 'bg-amber-50 text-amber-700 border-amber-200'
-                                  }`}
-                                >
-                                  {esc.severity || 'HIGH'}
-                                </span>
-                              </div>
-
-                              <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
-                                <div>
-                                  <span className="text-slate-500">Current Owner: </span>
-                                  <span className="font-mono text-slate-800 font-medium">
-                                    {esc.owner || 'sec_ops_team'}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="text-slate-500">Escalate To: </span>
-                                  <span className="font-mono text-slate-900 font-bold">
-                                    {esc.owner_manager || 'ciso_direct'}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="text-slate-500">Database: </span>
-                                  <span className="font-mono text-slate-700">
-                                    {esc.database_name || 'vuln_target'}
-                                  </span>
-                                </div>
-                                <div>
-                                  <span className="text-slate-500">SLA Due Date: </span>
-                                  <span className="font-mono text-rose-700 font-semibold">
-                                    {esc.due_date || 'Overdue'}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-                          ))}
+                        <div className="overflow-x-auto rounded-lg border border-slate-200">
+                          <table className="w-full text-[11px]">
+                            <thead className="bg-slate-50 text-slate-500">
+                              <tr>
+                                <th className="p-2 text-left font-semibold">Finding</th>
+                                <th className="p-2 text-left font-semibold">Ticket</th>
+                                <th className="p-2 text-left font-semibold">Issue</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {vulnTicketRows.map((r: any, idx: number) => (
+                                <tr key={idx}>
+                                  <td className="p-2 font-mono text-slate-800">{r.finding_id ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.ticket_id ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.ticket_issue ?? '-'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
                         </div>
                       )}
+                    </div>
+                    <div>
+                      <div className="text-xs font-semibold text-slate-800 mb-1.5">Exception Governance Defects ({vulnExceptionRows.length})</div>
+                      {vulnExceptionRows.length === 0 ? (
+                        <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">None.</div>
+                      ) : (
+                        <div className="overflow-x-auto rounded-lg border border-slate-200">
+                          <table className="w-full text-[11px]">
+                            <thead className="bg-slate-50 text-slate-500">
+                              <tr>
+                                <th className="p-2 text-left font-semibold">Exception</th>
+                                <th className="p-2 text-left font-semibold">Finding</th>
+                                <th className="p-2 text-left font-semibold">Defect</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {vulnExceptionRows.map((r: any, idx: number) => (
+                                <tr key={idx}>
+                                  <td className="p-2 font-mono text-slate-800">{r.exception_id ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.finding_id ?? '-'}</td>
+                                  <td className="p-2 font-mono text-slate-800">{r.exception_defect ?? '-'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                    <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                      Action authorized on sign-off: <span className="font-semibold text-slate-900">none</span> (the run only reports these findings).
                     </div>
                   </div>
                 )}

@@ -153,27 +153,10 @@ def list_gates(user: UserSession = Depends(get_current_user)) -> list[GateItem]:
                     "records_evaluated": rec_eval,
                     "exclusions_count": 3,
                 }
-        elif p_data and isinstance(p_data, dict):
-            if not p_summary:
-                p_summary = {}
-            p_summary["exceptions"] = p_data.get("exceptions", [])
-            p_summary["escalations"] = p_data.get("escalations", [])
-            p_summary["exceptions_count"] = len(p_data.get("exceptions", []))
-            p_summary["escalations_count"] = len(p_data.get("escalations", []))
-        elif "vuln" in a["control_id"].lower() or a.get("gate_type") == "vuln_approval":
-            from core.vulnerability_pipeline import discover_pending_exceptions, discover_escalation_candidates
-            try:
-                p_exc = discover_pending_exceptions()
-                p_esc = discover_escalation_candidates()
-                p_data = {"exceptions": p_exc, "escalations": p_esc}
-                p_summary = {
-                    "exceptions": p_exc,
-                    "escalations": p_esc,
-                    "exceptions_count": len(p_exc),
-                    "escalations_count": len(p_esc),
-                }
-            except Exception:
-                pass
+        elif is_vuln:
+            # Vulnerability gates are a sign-off on the review result (no exceptions/escalations are executed).
+            p_data = p_data if isinstance(p_data, dict) else {}
+            p_summary = p_summary or p_data.get("summary") or {}
 
         run_summary_dict = None
         if run_rec:
@@ -335,22 +318,15 @@ async def decide_gate(
             meta: dict[str, Any] = db_run.get("metadata") or {} if db_run else {}
 
             if body.decision == "approved":
-                from core.vulnerability_pipeline import apply_outcomes, get_as_of_date
-                from sim.audit_store import get_connection
-                conn = get_connection()
-                try:
-                    as_of = get_as_of_date(meta.get("as_of_date") or meta.get("as_of"))
-                    apply_res = apply_outcomes(conn, gate.run_id, user.user_id, as_of)
-                finally:
-                    conn.close()
-
-                meta["stage"] = "APPLIED"
+                # Sign-off only: record the reviewer's approval of the control result. No data changes.
+                meta["stage"] = "APPROVED"
+                meta["approved_by"] = effective_approver
                 meta["approved_gate"] = {
                     "gate_id": gate.gate_id,
                     "operator_id": user.user_id,
+                    "approved_by": effective_approver,
                     "comment": body.comment,
                 }
-                meta["apply_results"] = apply_res
                 save_audit_step(
                     step_id=f"step-{gate.run_id}-vuln-approval",
                     run_id=gate.run_id,
@@ -361,18 +337,8 @@ async def decide_gate(
                         "certificate_id": gate.gate_id,
                         "operator_id": user.user_id,
                         "comment": body.comment,
-                        "applied": apply_res,
+                        "decision": "approved",
                     },
-                )
-                save_audit_step(
-                    step_id=f"step-{gate.run_id}-5",
-                    run_id=gate.run_id,
-                    step_name="APPLY_OUTCOMES",
-                    status="completed",
-                    started_at=now_iso,
-                    completed_at=now_iso,
-                    records_processed=apply_res["approved_exceptions_applied"] + apply_res["escalated_tickets_applied"],
-                    metadata_json=apply_res,
                 )
                 upsert_audit_run(
                     run_id=gate.run_id,
@@ -384,7 +350,7 @@ async def decide_gate(
                     _RUNS_STORE[gate.run_id].status = "running"
                 await sse_broker.publish(
                     "run.updated",
-                    {"run_id": gate.run_id, "status": "running", "control_id": gate.control_id, "stage": "APPLIED"},
+                    {"run_id": gate.run_id, "status": "running", "control_id": gate.control_id, "stage": "APPROVED"},
                 )
             elif body.decision == "rejected":
                 meta["stage"] = "REJECTED"
