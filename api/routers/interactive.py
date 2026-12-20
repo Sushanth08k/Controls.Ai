@@ -68,6 +68,8 @@ class InterpretRequest(BaseModel):
     filename: str | None = None
     policy_id: str | None = None
     operator_email: str | None = None
+    # "execution" (default) moves records; "evaluation" only tests placement.
+    run_type: str | None = None
 
 
 class PreviewRequest(BaseModel):
@@ -622,7 +624,8 @@ async def interpret_document(
                 updated_dict["scope"] = patch["scope"]
             defn, _ = default_registry.load_definition_from_dict(updated_dict, approve_auto=True)
 
-    run_id = f"RUN-{uuid.uuid4().hex[:8]}"
+    is_evaluation = (req.run_type or "").lower() == "evaluation"
+    run_id = f"{'TEST' if is_evaluation else 'RUN'}-{uuid.uuid4().hex[:8]}"
 
     ret_years = parsed.get("retention_years", 5)
     sql_scripts: dict[str, str] = {}
@@ -660,6 +663,7 @@ async def interpret_document(
         "generated_sql": sql_scripts,
         "started_at": now_iso,
         "operator_email": op_email,
+        "run_type": "evaluation" if is_evaluation else "execution",
     }
     _INTERACTIVE_SESSIONS[run_id] = session
 
@@ -681,6 +685,7 @@ async def interpret_document(
             "operator_email": op_email,
             "editor_email": op_email,
             "generated_sql": sql_scripts,
+            "run_type": "evaluation" if is_evaluation else "execution",
         },
     )
     save_audit_step(
@@ -930,11 +935,13 @@ async def execute_archival_step(req: ExecuteStepRequest) -> dict[str, Any]:
             step_id=f"step-{req.run_id}-3",
             run_id=req.run_id,
             step_name="MERKLE_VERIFY",
-            status="completed",
+            status="completed" if copy_res["merkle_roots_match"] else "failed",
             started_at=now_iso,
             completed_at=now_iso,
             records_processed=copy_res["copied_count"],
+            error_message=None if copy_res["merkle_roots_match"] else "Source and archive Merkle roots differ",
             metadata_json={
+                "hash_spec": copy_res.get("hash_spec"),
                 "source_merkle_root": copy_res["source_merkle_root"],
                 "archive_merkle_root": copy_res["archive_merkle_root"],
                 "merkle_roots_match": copy_res["merkle_roots_match"],
@@ -984,7 +991,13 @@ async def execute_archival_step(req: ExecuteStepRequest) -> dict[str, Any]:
             "archive_merkle_root": copy_res["archive_merkle_root"],
             "merkle_roots_match": copy_res["merkle_roots_match"],
             "attestation_token": attestation_token,
-            "summary_message": f"Archival SQL executed successfully! {copy_res['copied_count']} records copied to archive_transactions with cryptographic hashes. Ready for Step 3: Verification.",
+            "summary_message": (
+                f"Archival SQL executed successfully! {copy_res['copied_count']} records copied to archive_transactions; "
+                "full-row SHA-256 Merkle roots match. Ready for Step 3: Verification."
+                if copy_res["merkle_roots_match"]
+                else f"WARNING: {copy_res['copied_count']} records copied but source and archive Merkle roots DIFFER. "
+                "Do not proceed to cleanup; investigate the archive copy."
+            ),
             "next_action_label": f"Step 3: Verify {copy_res['copied_count']} Archived Records (Integrity & Cryptographic Check)",
         }
 
@@ -1341,6 +1354,207 @@ async def commit_source_cleanup(req: CleanupRequest) -> dict[str, Any]:
         operator_comment=req.operator_comment,
         operator_id=req.operator_id,
     )
+
+
+class EvaluateRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    control_id: str
+    run_id: str
+    rules: list[dict[str, Any]] | None = None
+    exceptions: list[dict[str, Any]] | None = None
+    operator_email: str | None = None
+
+
+# Findings are capped per run so a badly broken table cannot flood the findings store;
+# the full record list is always kept in the evidence payload.
+_MAX_FINDINGS_PER_EVALUATION = 100
+
+
+@router.post("/evaluate")
+async def evaluate_archival_control(
+    req: EvaluateRequest,
+    x_user_email: str | None = Header(default=None),
+) -> dict[str, Any]:
+    """Control test (evaluation): read-only check that source/archive placement obeys the extracted rules."""
+    from core.archival_evaluator import CATEGORY_META, evaluate_archival_placement
+    from sim.audit_store import save_audit_finding
+
+    defn = default_registry.get_definition(req.control_id)
+    if not defn:
+        raise HTTPException(status_code=404, detail="Control not found")
+    if defn.archetype != "D":
+        raise HTTPException(status_code=400, detail="Evaluation is only available for archival controls")
+
+    session = _INTERACTIVE_SESSIONS.get(req.run_id, {})
+    rules = req.rules if req.rules is not None else session.get("rules", [])
+    exceptions = req.exceptions if req.exceptions is not None else session.get("exceptions", [])
+    operator = req.operator_email or x_user_email or session.get("operator_email") or "operator@bank.internal"
+
+    started = datetime.datetime.now(datetime.timezone.utc)
+    try:
+        result = evaluate_archival_placement(rules, exceptions, as_of=started)
+    except Exception as e:
+        logger.exception("Archival evaluation failed for %s", req.run_id)
+        now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        upsert_audit_run(run_id=req.run_id, status="failed", completed_at=now_iso, error_message=f"Evaluation error: {e}")
+        save_audit_step(
+            step_id=f"step-{req.run_id}-eval",
+            run_id=req.run_id,
+            step_name="CONTROL_EVALUATION",
+            status="failed",
+            started_at=started.isoformat(),
+            completed_at=now_iso,
+            error_message=str(e),
+        )
+        raise HTTPException(status_code=500, detail=f"Evaluation failed: {e}")
+
+    finished = datetime.datetime.now(datetime.timezone.utc)
+    finished_iso = finished.isoformat()
+    verdict = result["verdict"]
+    counts = result["counts"]
+    run_status = "passed" if verdict == "PASS" else "failed"
+
+    # Tamper-evident ledger entry over the canonical result
+    ledger_entry = _SHARED_LEDGER.append(
+        control_id=defn.control_id,
+        control_version=defn.version,
+        definition_sha256=default_registry.get_hash(defn.control_id) or "hash",
+        run_id=req.run_id,
+        kind="control_evaluation",
+        payload=result,
+        payload_ref=f"controls/{req.run_id}/evaluation",
+        actor=operator,
+        ts=finished,
+    )
+
+    step_id = f"step-{req.run_id}-eval"
+    save_audit_step(
+        step_id=step_id,
+        run_id=req.run_id,
+        step_name="CONTROL_EVALUATION",
+        status="completed",
+        started_at=started.isoformat(),
+        completed_at=finished_iso,
+        records_processed=counts["records_evaluated"],
+        metadata_json={
+            "verdict": verdict,
+            "failed_records": counts["failed_records"],
+            "checks": [{k: c[k] for k in ("check_id", "status", "failures")} for c in result["checks"]],
+            "operator": operator,
+        },
+    )
+
+    evidence_id = f"EVD-EVAL-{uuid.uuid4().hex[:10].upper()}"
+    save_audit_evidence(
+        evidence_id=evidence_id,
+        run_id=req.run_id,
+        control_id=defn.control_id,
+        step_id=step_id,
+        evidence_type="control_evaluation",
+        evidence_payload={
+            **result,
+            "rules_tested": rules,
+            "exceptions_tested": exceptions,
+            "operator": operator,
+            "ledger": {
+                "seq": ledger_entry.seq,
+                "payload_sha256": ledger_entry.payload_sha256,
+                "entry_hash": ledger_entry.entry_hash,
+                "prev_hash": ledger_entry.prev_hash,
+            },
+        },
+    )
+
+    for rec in [r for r in result["records"] if r["failed"]][:_MAX_FINDINGS_PER_EVALUATION]:
+        primary = next(i for i in rec["issues"] if i in CATEGORY_META and CATEGORY_META[i]["severity"] != "low")
+        meta = CATEGORY_META[primary]
+        save_audit_finding(
+            finding_id=f"FND-{req.run_id}-{rec['transaction_id']}",
+            run_id=req.run_id,
+            control_id=defn.control_id,
+            title=meta["title"],
+            severity=meta["severity"],
+            status="open",
+            affected_record=rec["transaction_id"],
+            description=(
+                f"{meta['explanation']} Found in: {rec['location']}; expected in: {rec['expected_location']}."
+            ),
+            risk_score={"critical": 9.0, "high": 7.0}.get(meta["severity"], 4.0),
+            details_json=rec,
+        )
+
+    upsert_audit_run(
+        run_id=req.run_id,
+        control_id=defn.control_id,
+        version=defn.version,
+        archetype=defn.archetype,
+        status=run_status,
+        completed_at=finished_iso,
+        records_evaluated=counts["records_evaluated"],
+        records_eligible=counts["correctly_archived"] + counts["failed_records"],
+        records_processed=counts["records_evaluated"],
+        records_affected=0,  # evaluation never modifies data
+        source_db=result["tables"]["source"],
+        archive_db=result["tables"]["archive"],
+        metadata_json={
+            "run_type": "evaluation",
+            "verdict": verdict,
+            "explanation": result["explanation"],
+            "evidence_id": evidence_id,
+            "failed_records": counts["failed_records"],
+            "ledger_entry_hash": ledger_entry.entry_hash,
+            "evaluated_by": operator,
+        },
+    )
+
+    run_item = _RUNS_STORE.get(req.run_id)
+    if run_item:
+        run_item.status = run_status
+        run_item.completed_at = finished_iso
+        run_item.records_scanned = counts["records_evaluated"]
+        run_item.passed = counts["records_evaluated"] - counts["failed_records"]
+        run_item.failed = counts["failed_records"]
+        run_item.evidence_id = evidence_id
+        run_item.executor_email = operator
+    if session:
+        session["status"] = run_status
+        session["evaluation"] = result
+
+    return {
+        "run_id": req.run_id,
+        "control_id": defn.control_id,
+        **result,
+        "evidence_id": evidence_id,
+        "operator": operator,
+        "ledger": {
+            "seq": ledger_entry.seq,
+            "payload_sha256": ledger_entry.payload_sha256,
+            "entry_hash": ledger_entry.entry_hash,
+        },
+    }
+
+
+@router.get("/evaluation/{run_id}")
+def get_evaluation_result(run_id: str) -> dict[str, Any]:
+    """Return the stored result of a control evaluation run (for reopening from Control Runs)."""
+    ev = next(
+        (e for e in reversed(list_audit_evidence(run_id)) if e.get("evidence_type") == "control_evaluation"),
+        None,
+    )
+    if not ev:
+        raise HTTPException(status_code=404, detail="No evaluation result recorded for this run")
+    payload = ev.get("payload")
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=500, detail="Stored evaluation evidence is unreadable")
+    run = get_audit_run(run_id) or {}
+    return {
+        "run_id": run_id,
+        "control_id": ev.get("control_id"),
+        **payload,
+        "evidence_id": ev.get("evidence_id"),
+        "recorded_at": ev.get("created_at"),
+        "run_status": run.get("status"),
+    }
 
 
 @router.post("/reseed")

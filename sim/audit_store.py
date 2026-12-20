@@ -119,6 +119,24 @@ def init_audit_tables(conn: sqlite3.Connection | None = None) -> None:
             status TEXT DEFAULT 'Ready'
         );
 
+        -- Integrity reference captured at archival time, before any source cleanup.
+        -- One row per archived record (full-row SHA-256) plus one Merkle root per run.
+        CREATE TABLE IF NOT EXISTS archive_integrity_manifest (
+            run_id TEXT NOT NULL,
+            transaction_id TEXT NOT NULL,
+            row_sha256 TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, transaction_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS archive_integrity_roots (
+            run_id TEXT PRIMARY KEY,
+            merkle_root TEXT NOT NULL,
+            leaf_count INTEGER NOT NULL,
+            hash_spec TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_audit_steps_run ON control_audit_steps(run_id);
         CREATE INDEX IF NOT EXISTS idx_audit_findings_run ON control_findings(run_id);
         CREATE INDEX IF NOT EXISTS idx_audit_evidence_run ON control_evidence(run_id);
@@ -831,3 +849,65 @@ def delete_policy_document(policy_id: str) -> bool:
     finally:
         conn.close()
 
+
+def save_archive_manifest(
+    run_id: str,
+    leaves: list[tuple[str, str]],
+    merkle_root: str,
+    hash_spec: str,
+) -> None:
+    """Record the full-row hashes and Merkle root of records copied to the archive by a run.
+
+    Re-running the copy for the same run replaces that run's manifest.
+    """
+    init_audit_tables()
+    conn = get_connection()
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM archive_integrity_manifest WHERE run_id = ?", (run_id,))
+        cur.executemany(
+            "INSERT INTO archive_integrity_manifest (run_id, transaction_id, row_sha256, created_at) VALUES (?, ?, ?, ?)",
+            [(run_id, str(tid), h, now_iso) for tid, h in leaves],
+        )
+        cur.execute(
+            """INSERT INTO archive_integrity_roots (run_id, merkle_root, leaf_count, hash_spec, created_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(run_id) DO UPDATE SET
+                 merkle_root = excluded.merkle_root,
+                 leaf_count = excluded.leaf_count,
+                 hash_spec = excluded.hash_spec,
+                 created_at = excluded.created_at""",
+            (run_id, merkle_root, len(leaves), hash_spec, now_iso),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def load_archive_manifests() -> dict[str, dict[str, Any]]:
+    """Return {run_id: {merkle_root, leaf_count, hash_spec, leaves: {transaction_id: row_sha256}}}."""
+    init_audit_tables()
+    conn = get_connection()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT run_id, merkle_root, leaf_count, hash_spec FROM archive_integrity_roots")
+        out: dict[str, dict[str, Any]] = {
+            r["run_id"]: {
+                "merkle_root": r["merkle_root"],
+                "leaf_count": r["leaf_count"],
+                "hash_spec": r["hash_spec"],
+                "leaves": {},
+            }
+            for r in cur.fetchall()
+        }
+        cur.execute("SELECT run_id, transaction_id, row_sha256 FROM archive_integrity_manifest")
+        for r in cur.fetchall():
+            # Leaves without a root row are kept so the evaluator can flag the broken manifest.
+            entry = out.setdefault(
+                r["run_id"], {"merkle_root": None, "leaf_count": 0, "hash_spec": None, "leaves": {}}
+            )
+            entry["leaves"][r["transaction_id"]] = r["row_sha256"]
+        return out
+    finally:
+        conn.close()
