@@ -709,7 +709,7 @@ def get_full_audit_bundle(run_id: str) -> dict[str, Any] | None:
     elif meta.get("policy_used") and isinstance(meta.get("policy_used"), dict):
         mpu = meta["policy_used"]
         p_text = mpu.get("extracted_text") or meta.get("policy_text") or meta.get("document_text") or ""
-        fn = mpu.get("filename") or meta.get("filename") or run.get("policy_filename") or "vulnerability_management_policy_v1.0.txt"
+        fn = mpu.get("filename") or meta.get("filename") or run.get("policy_filename") or "vulnerability_management_standard_v1.0.txt"
         policy_used = {
             "policy_id": mpu.get("policy_id") or pol_id or f"POL-{run_id[:8]}",
             "filename": fn,
@@ -723,7 +723,7 @@ def get_full_audit_bundle(run_id: str) -> dict[str, Any] | None:
         }
     elif (meta.get("filename") or run.get("policy_filename") or meta.get("policy_text")) and (pol_id or meta.get("filename") or run.get("policy_filename")):
         p_text = meta.get("policy_text") or meta.get("document_text") or ""
-        fn = meta.get("filename") or run.get("policy_filename") or "vulnerability_management_policy_v1.0.txt"
+        fn = meta.get("filename") or run.get("policy_filename") or "vulnerability_management_standard_v1.0.txt"
         policy_used = {
             "policy_id": pol_id or f"POL-{run_id[:8]}",
             "filename": fn,

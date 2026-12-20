@@ -52,6 +52,13 @@ class RunItem(BaseModel):
     policy_used: dict[str, Any] | None = None
     operator_email: str | None = None
     executor_email: str | None = None
+    # Vulnerability control (CTL-VULN-001) runs: workflow stage and final PASS / FAIL / INCONCLUSIVE
+    stage: str | None = None
+    test_result: str | None = None
+
+
+def _is_vuln_control(control_id: str | None) -> bool:
+    return "vuln" in str(control_id or "").lower()
 
 
 _RUNS_STORE: dict[str, RunItem] = {}
@@ -60,6 +67,15 @@ _RUNS_STORE: dict[str, RunItem] = {}
 def _audit_row_to_run_item(row: dict[str, Any]) -> RunItem:
     meta = row.get("metadata") or {}
     targets = meta.get("targets", [row.get("source_db") or "core_banking_sim"])
+    stage = meta.get("stage")
+    test_result = None
+    if _is_vuln_control(row.get("control_id")):
+        # Databases actually in scope for this run (from the run's scope summary), not a placeholder.
+        assets = (meta.get("scope_summary") or {}).get("assets") or []
+        in_scope = [a.get("database_name") for a in assets if a.get("in_scope") == 1 and a.get("database_name")]
+        if in_scope:
+            targets = in_scope
+        test_result = (meta.get("control_result") or {}).get("overall_result")
     pol_id = row.get("policy_id") or meta.get("policy_id")
     pol_fname = meta.get("filename") or row.get("policy_filename")
 
@@ -97,7 +113,7 @@ def _audit_row_to_run_item(row: dict[str, Any]) -> RunItem:
     elif meta.get("policy_used") and isinstance(meta.get("policy_used"), dict):
         mpu = meta["policy_used"]
         p_text = mpu.get("extracted_text") or meta.get("policy_text") or meta.get("document_text") or ""
-        fn = mpu.get("filename") or pol_fname or row.get("policy_filename") or "vulnerability_management_policy_v1.0.txt"
+        fn = mpu.get("filename") or pol_fname or row.get("policy_filename") or "vulnerability_management_standard_v1.0.txt"
         pol_id = mpu.get("policy_id") or pol_id or f"POL-{row['run_id'][:8]}"
         pol_fname = fn
         policy_used_summary = {
@@ -112,7 +128,7 @@ def _audit_row_to_run_item(row: dict[str, Any]) -> RunItem:
         }
     elif (pol_fname or row.get("policy_filename") or meta.get("policy_text")) and (pol_id or pol_fname or row.get("policy_filename")):
         p_text = meta.get("policy_text") or meta.get("document_text") or ""
-        fn = pol_fname or row.get("policy_filename") or "vulnerability_management_policy_v1.0.txt"
+        fn = pol_fname or row.get("policy_filename") or "vulnerability_management_standard_v1.0.txt"
         pol_id = pol_id or f"POL-{row['run_id'][:8]}"
         pol_fname = fn
         policy_used_summary = {
@@ -148,6 +164,8 @@ def _audit_row_to_run_item(row: dict[str, Any]) -> RunItem:
         policy_id=pol_id,
         policy_filename=pol_fname,
         policy_used=policy_used_summary,
+        stage=stage,
+        test_result=test_result,
         operator_email=(
             meta.get("operator_email")
             if meta.get("operator_email") and "@" in str(meta.get("operator_email"))
@@ -195,23 +213,27 @@ def list_runs() -> list[RunItem]:
         item = _audit_row_to_run_item(r)
         db_items[item.run_id] = item
 
-    # Merge in-memory state (in-memory takes precedence for active runs)
-    merged = {**db_items, **_RUNS_STORE}
+    # Merge in-memory state (in-memory takes precedence for active runs). Vulnerability runs are always
+    # rebuilt from the persisted record, which carries their stage, result and in-scope databases.
+    merged = {**db_items, **{k: v for k, v in _RUNS_STORE.items() if not (_is_vuln_control(v.control_id) and k in db_items)}}
     return sorted(list(merged.values()), key=lambda x: x.started_at, reverse=True)
 
 
 @router.get("/{run_id}", response_model=RunItem)
 def get_run(run_id: str) -> RunItem:
     """Retrieve run by ID, falling back to SQLite persistent audit records."""
-    if run_id in _RUNS_STORE:
+    if run_id in _RUNS_STORE and not _is_vuln_control(_RUNS_STORE[run_id].control_id):
         return _RUNS_STORE[run_id]
 
     db_run = get_audit_run(run_id)
     if db_run:
         item = _audit_row_to_run_item(db_run)
-        _RUNS_STORE[run_id] = item
+        if not _is_vuln_control(item.control_id):
+            _RUNS_STORE[run_id] = item
         return item
 
+    if run_id in _RUNS_STORE:
+        return _RUNS_STORE[run_id]
     raise HTTPException(status_code=404, detail="Run not found")
 
 

@@ -9,7 +9,8 @@ Evaluates four control requirements against the vulnerability tables in bank_cor
 
 Design rules:
 - Evaluation is read-only: every check runs on a `mode=ro` + `query_only` connection.
-- All SQL is fixed and parameterised; the exact text passed to sqlite is returned to the UI.
+- Like the archival control test, SQL only reads the data (short, fixed, parameterised SELECTs);
+  the policy rules are applied in Python. The exact statements executed are returned to the UI.
 - PASS / FAIL / INCONCLUSIVE is decided here from each row's result code, never by an LLM.
 - vuln_tickets is not used anywhere in this module.
 - The only writes are (a) registering an SLA policy version when a run starts and
@@ -50,431 +51,489 @@ ALL_SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 
 
 # ==============================================================================
-# SQL BUILDING BLOCKS (fixed text; values arrive only as bound parameters)
+# SQL: plain reads only. Like the archival control test, each check reads the data
+# it needs with short SELECTs and applies the policy rules in Python (below), so the
+# executed SQL stays readable and the PASS / FAIL logic is in one testable place.
 # ==============================================================================
 
-_SCOPED_ASSETS = """scoped_assets AS (
-    SELECT a.*
-    FROM vuln_assets a
-    WHERE CASE
-        WHEN json_array_length(:scope_targets) = 0 THEN a.in_scope = 1
-        ELSE (
-            LOWER(a.database_name) IN (SELECT LOWER(value) FROM json_each(:scope_targets))
-            OR LOWER(a.asset_id) IN (SELECT LOWER(value) FROM json_each(:scope_targets))
-        )
-    END
-)"""
+SQL_ASSETS_AND_SCANS = """SELECT a.asset_id, a.database_name, a.tier, a.scan_frequency, a.in_scope,
+       s.scan_id, s.scan_type, s.status, s.start_time
+FROM vuln_assets a
+LEFT JOIN vuln_scan_runs s ON s.asset_id = a.asset_id
+ORDER BY a.asset_id, s.start_time"""
 
-_SLA = """sla AS (
-    SELECT
-        MAX(CASE WHEN sla_key = 'KEV' THEN sla_days END) AS kev_days,
-        MAX(CASE WHEN sla_key = 'CRITICAL' THEN sla_days END) AS critical_days,
-        MAX(CASE WHEN sla_key = 'HIGH' THEN sla_days END) AS high_days,
-        MAX(CASE WHEN sla_key = 'MEDIUM' THEN sla_days END) AS medium_days,
-        MAX(CASE WHEN sla_key = 'LOW' THEN sla_days END) AS low_days
-    FROM vuln_sla_policy
-    WHERE policy_version = :policy_version
-)"""
+SQL_SLA_POLICY = """SELECT sla_key, sla_days
+FROM vuln_sla_policy
+WHERE policy_version = :policy_version"""
 
-_FINDINGS = """findings AS (
-    SELECT
-        v.vulnerability_id,
-        a.asset_id,
-        a.database_name,
-        a.tier AS asset_tier,
-        a.owner AS asset_owner,
-        a.owner_manager AS responsible_manager,
-        v.cve_id,
-        UPPER(v.severity) AS severity,
-        COALESCE(v.is_kev, 0) AS is_kev,
-        UPPER(v.status) AS status,
-        substr(v.discovered_at, 1, 10) AS discovered_at,
-        substr(v.patched_at, 1, 10) AS remediated_at,
-        substr(v.last_seen, 1, 10) AS last_seen,
-        CASE WHEN COALESCE(v.is_kev, 0) = 1 THEN 'KEV' ELSE UPPER(v.severity) END AS sla_basis,
-        CASE
-            WHEN COALESCE(v.is_kev, 0) = 1 THEN s.kev_days
-            WHEN UPPER(v.severity) = 'CRITICAL' THEN s.critical_days
-            WHEN UPPER(v.severity) = 'HIGH' THEN s.high_days
-            WHEN UPPER(v.severity) = 'MEDIUM' THEN s.medium_days
-            WHEN UPPER(v.severity) = 'LOW' THEN s.low_days
-        END AS sla_days
-    FROM db_vulnerabilities v
-    JOIN scoped_assets a
-        ON a.asset_id = v.asset_id
-        OR (v.asset_id IS NULL AND a.database_name = v.database_name)
-    CROSS JOIN sla s
-    WHERE (
-        UPPER(v.severity) IN (SELECT UPPER(value) FROM json_each(:governed_severities))
-        OR COALESCE(v.is_kev, 0) = 1
-    )
-),
-findings_dl AS (
-    SELECT
-        f.*,
-        CASE WHEN f.sla_days IS NULL OR f.discovered_at IS NULL THEN NULL
-             ELSE date(f.discovered_at, '+' || f.sla_days || ' days') END AS remediation_deadline
-    FROM findings f
-)"""
+SQL_VULNERABILITIES = """SELECT v.vulnerability_id, v.asset_id, a.database_name, a.in_scope,
+       a.owner AS asset_owner, a.owner_manager AS responsible_manager,
+       v.cve_id, v.severity, v.is_kev, v.status, v.discovered_at, v.patched_at
+FROM db_vulnerabilities v
+JOIN vuln_assets a ON a.asset_id = v.asset_id
+ORDER BY v.vulnerability_id"""
 
-_EXCEPTIONS = """exc_flags AS (
-    SELECT
-        e.exception_id,
-        e.finding_id,
-        UPPER(e.status) AS exception_status,
-        e.requested_by,
-        substr(e.requested_at, 1, 10) AS requested_at,
-        e.approved_by,
-        e.approved_at,
-        e.compensating_control,
-        substr(e.expires_at, 1, 10) AS expires_at,
-        e.justification,
-        v.vulnerability_id AS linked_vulnerability_id,
-        v.asset_id,
-        UPPER(v.severity) AS severity,
-        COALESCE(v.is_kev, 0) AS is_kev,
-        UPPER(v.status) AS finding_status,
-        CASE WHEN ap.approver_id IS NOT NULL THEN 1 ELSE 0 END AS approver_authorized,
-        ap.role AS approver_role,
-        CASE WHEN UPPER(v.severity) IN (SELECT UPPER(value) FROM json_each(:cc_required_severities))
-                  OR COALESCE(v.is_kev, 0) = 1 THEN 1 ELSE 0 END AS compensating_control_required,
-        CAST(julianday(substr(e.expires_at, 1, 10)) - julianday(substr(e.requested_at, 1, 10)) AS INTEGER) AS duration_days,
-        CAST(julianday(substr(e.expires_at, 1, 10)) - julianday(:as_of) AS INTEGER) AS days_to_expiry,
-        CASE WHEN e.approved_by IS NULL OR TRIM(e.approved_by) = '' THEN 1 ELSE 0 END AS missing_approver,
-        CASE WHEN e.approved_at IS NULL OR TRIM(e.approved_at) = '' THEN 1 ELSE 0 END AS missing_approved_at,
-        CASE WHEN e.compensating_control IS NULL OR TRIM(e.compensating_control) = '' THEN 1 ELSE 0 END AS missing_compensating_control
-    FROM vuln_exceptions e
-    LEFT JOIN db_vulnerabilities v ON v.vulnerability_id = e.finding_id
-    LEFT JOIN vuln_exception_approvers ap
-        ON LOWER(ap.approver_id) = LOWER(e.approved_by) AND ap.active = 1
-),
-exc_eval AS (
-    SELECT
-        x.*,
-        CASE
-            WHEN x.linked_vulnerability_id IS NULL THEN 'ORPHAN_EXCEPTION'
-            WHEN x.exception_status = 'PENDING_APPROVAL' THEN 'PENDING_APPROVAL'
-            WHEN x.exception_status = 'REJECTED' THEN 'REJECTED'
-            WHEN x.exception_status NOT IN ('APPROVED', 'EXPIRED') THEN 'UNKNOWN_STATUS'
-            WHEN x.missing_approver = 1 THEN 'APPROVED_WITHOUT_APPROVER'
-            WHEN x.approver_authorized = 0 THEN 'UNAUTHORIZED_APPROVER'
-            WHEN x.missing_approved_at = 1 THEN 'MISSING_APPROVAL_TIMESTAMP'
-            WHEN x.compensating_control_required = 1 AND x.missing_compensating_control = 1 THEN 'MISSING_COMPENSATING_CONTROL'
-            WHEN x.expires_at IS NULL OR x.expires_at = '' THEN 'MISSING_EXPIRY'
-            WHEN x.exception_status = 'EXPIRED' OR x.expires_at < :as_of THEN 'EXPIRED'
-            WHEN x.duration_days > :exception_max_days THEN 'DURATION_EXCEEDS_POLICY'
-            ELSE 'VALID'
-        END AS validity
-    FROM exc_flags x
-),
-valid_exc AS (
-    SELECT finding_id, MIN(exception_id) AS exception_id
-    FROM exc_eval
-    WHERE validity = 'VALID'
-    GROUP BY finding_id
-),
-any_exc AS (
-    SELECT finding_id, group_concat(exception_id || ' (' || validity || ')', ', ') AS exception_summary
-    FROM exc_eval
-    GROUP BY finding_id
-)"""
+SQL_EXCEPTIONS = """SELECT e.exception_id, e.finding_id, e.status, e.requested_by, e.requested_at,
+       e.approved_by, e.approved_at, e.compensating_control, e.expires_at, e.justification,
+       v.vulnerability_id AS linked_vulnerability_id, v.asset_id, v.severity, v.is_kev,
+       v.status AS finding_status, ap.role AS approver_role
+FROM vuln_exceptions e
+LEFT JOIN db_vulnerabilities v ON v.vulnerability_id = e.finding_id
+LEFT JOIN vuln_exception_approvers ap ON LOWER(ap.approver_id) = LOWER(e.approved_by) AND ap.active = 1
+ORDER BY e.exception_id"""
 
-_BUSINESS_CALENDAR = """cal(d) AS (
-    SELECT date(:as_of, '-730 days')
-    UNION ALL
-    SELECT date(d, '+1 day') FROM cal WHERE d < date(:as_of, '+60 days')
-),
-bdays AS (
-    SELECT d FROM cal WHERE strftime('%w', d) NOT IN ('0', '6')
-)"""
+SQL_ESCALATIONS = """SELECT escalation_id, vulnerability_id, escalated_to, escalated_at, status, reviewed_by, reviewed_at
+FROM vuln_escalations
+ORDER BY vulnerability_id, escalated_at"""
+
+CHECK_QUERIES: dict[str, list[str]] = {
+    "Q1": [SQL_ASSETS_AND_SCANS],
+    "Q2": [SQL_SLA_POLICY, SQL_VULNERABILITIES, SQL_EXCEPTIONS],
+    "Q3": [SQL_SLA_POLICY, SQL_VULNERABILITIES, SQL_EXCEPTIONS, SQL_ESCALATIONS],
+    "Q4": [SQL_EXCEPTIONS],
+}
 
 
-SQL_Q1_REGULAR_SCANNING = f"""WITH RECURSIVE
-{_SCOPED_ASSETS},
-sched AS (
-    SELECT *
-    FROM vuln_scan_runs
-    WHERE UPPER(COALESCE(scan_type, 'SCHEDULED')) = 'SCHEDULED'
-),
-ok AS (
-    SELECT
-        asset_id,
-        start_time,
-        LAG(start_time) OVER (PARTITION BY asset_id ORDER BY start_time) AS prev_start
-    FROM sched
-    WHERE UPPER(status) = 'COMPLETED'
-),
-ok_agg AS (
-    SELECT
-        asset_id,
-        COUNT(*) AS successful_scans,
-        MAX(start_time) AS last_success,
-        MAX(CAST(julianday(substr(start_time, 1, 10)) - julianday(substr(prev_start, 1, 10)) AS INTEGER)) AS max_gap_days
-    FROM ok
-    GROUP BY asset_id
-),
-all_agg AS (
-    SELECT
-        asset_id,
-        COUNT(*) AS total_scans,
-        SUM(CASE WHEN UPPER(status) <> 'COMPLETED' THEN 1 ELSE 0 END) AS unsuccessful_scans
-    FROM sched
-    GROUP BY asset_id
-),
-latest AS (
-    SELECT s.asset_id, s.scan_id, s.status, s.start_time
-    FROM sched s
-    WHERE s.scan_id = (
-        SELECT s2.scan_id FROM sched s2
-        WHERE s2.asset_id = s.asset_id
-        ORDER BY s2.start_time DESC, s2.scan_id DESC
-        LIMIT 1
-    )
-),
-assets AS (
-    SELECT
-        a.asset_id,
-        a.database_name,
-        a.tier,
-        UPPER(a.scan_frequency) AS scan_frequency,
-        CASE UPPER(a.scan_frequency)
-            WHEN 'DAILY' THEN :daily_scan_max_age_days
-            WHEN 'WEEKLY' THEN :weekly_scan_max_age_days
-            WHEN 'MONTHLY' THEN :monthly_scan_max_age_days
-        END AS max_scan_age_days,
-        COALESCE(aa.total_scans, 0) AS total_scheduled_scans,
-        COALESCE(oa.successful_scans, 0) AS successful_scans,
-        COALESCE(aa.unsuccessful_scans, 0) AS unsuccessful_scans,
-        l.scan_id AS latest_scan_id,
-        UPPER(l.status) AS latest_scan_status,
-        l.start_time AS latest_scan_at,
-        oa.last_success AS last_successful_scan_at,
-        CAST(julianday(:as_of) - julianday(substr(oa.last_success, 1, 10)) AS INTEGER) AS days_since_successful_scan,
-        oa.max_gap_days AS max_historical_gap_days
-    FROM scoped_assets a
-    LEFT JOIN all_agg aa ON aa.asset_id = a.asset_id
-    LEFT JOIN ok_agg oa ON oa.asset_id = a.asset_id
-    LEFT JOIN latest l ON l.asset_id = a.asset_id
-)
-SELECT
-    asset_id,
-    database_name,
-    tier,
-    scan_frequency,
-    max_scan_age_days,
-    total_scheduled_scans,
-    successful_scans,
-    unsuccessful_scans,
-    latest_scan_id,
-    latest_scan_status,
-    latest_scan_at,
-    last_successful_scan_at,
-    days_since_successful_scan,
-    CASE WHEN last_successful_scan_at IS NULL OR max_scan_age_days IS NULL THEN NULL
-         ELSE date(substr(last_successful_scan_at, 1, 10), '+' || max_scan_age_days || ' days') END AS next_scan_due,
-    max_historical_gap_days,
-    CASE
-        WHEN max_scan_age_days IS NULL THEN 'INCONCLUSIVE_UNKNOWN_FREQUENCY'
-        WHEN total_scheduled_scans = 0 THEN 'NEVER_SCANNED'
-        WHEN latest_scan_status <> 'COMPLETED'
-             AND (last_successful_scan_at IS NULL OR days_since_successful_scan > max_scan_age_days)
-             THEN 'LATEST_SCAN_FAILED_AND_OVERDUE'
-        WHEN last_successful_scan_at IS NULL THEN 'NO_SUCCESSFUL_SCAN'
-        WHEN days_since_successful_scan > max_scan_age_days THEN 'SCAN_OVERDUE'
-        WHEN latest_scan_status <> 'COMPLETED' THEN 'LATEST_SCAN_FAILED'
-        WHEN max_historical_gap_days > max_scan_age_days THEN 'HISTORICAL_SCAN_GAP'
-        ELSE 'COMPLIANT'
-    END AS scan_result
-FROM assets
-ORDER BY asset_id"""
+def _display_sql(check_id: str) -> str:
+    """The exact statements a check executes, in order, as shown in the UI."""
+    return ";\n\n".join(CHECK_QUERIES[check_id]) + ";"
 
 
-SQL_Q2_REMEDIATION_SLA = f"""WITH
-{_SCOPED_ASSETS},
-{_SLA},
-{_FINDINGS},
-{_EXCEPTIONS}
-SELECT
-    f.vulnerability_id,
-    f.asset_id,
-    f.database_name,
-    f.cve_id,
-    f.severity,
-    f.is_kev,
-    f.status,
-    f.sla_basis,
-    f.sla_days,
-    f.discovered_at,
-    f.remediation_deadline,
-    f.remediated_at,
-    CAST(julianday(CASE WHEN f.status IN ('PATCHED', 'CLOSED') AND f.remediated_at IS NOT NULL
-                        THEN f.remediated_at ELSE :as_of END) - julianday(f.discovered_at) AS INTEGER) AS age_days,
-    CASE WHEN f.remediation_deadline IS NULL THEN NULL
-         ELSE CAST(julianday(f.remediation_deadline) - julianday(:as_of) AS INTEGER) END AS days_to_deadline,
-    CASE
-        WHEN f.remediation_deadline IS NULL THEN NULL
-        WHEN f.status IN ('PATCHED', 'CLOSED') AND f.remediated_at > f.remediation_deadline
-            THEN CAST(julianday(f.remediated_at) - julianday(f.remediation_deadline) AS INTEGER)
-        WHEN f.status NOT IN ('PATCHED', 'CLOSED') AND :as_of > f.remediation_deadline
-            THEN CAST(julianday(:as_of) - julianday(f.remediation_deadline) AS INTEGER)
-        ELSE 0
-    END AS days_overdue,
-    ve.exception_id AS valid_exception_id,
-    ae.exception_summary AS exceptions_on_record,
-    CASE
-        WHEN f.remediation_deadline IS NULL THEN 'INCONCLUSIVE_NO_SLA'
-        WHEN f.status IN ('PATCHED', 'CLOSED') AND f.remediated_at IS NULL THEN 'INCONCLUSIVE_MISSING_REMEDIATION_DATE'
-        WHEN f.status IN ('PATCHED', 'CLOSED') AND f.remediated_at <= f.remediation_deadline THEN 'REMEDIATED_ON_TIME'
-        WHEN f.status IN ('PATCHED', 'CLOSED') THEN 'REMEDIATED_LATE'
-        WHEN :as_of <= f.remediation_deadline THEN 'WITHIN_SLA'
-        WHEN ve.exception_id IS NOT NULL THEN 'OVERDUE_EXCEPTION_COVERED'
-        WHEN ae.finding_id IS NOT NULL THEN 'OVERDUE_EXCEPTION_INVALID'
-        ELSE 'OVERDUE'
-    END AS sla_result
-FROM findings_dl f
-LEFT JOIN valid_exc ve ON ve.finding_id = f.vulnerability_id
-LEFT JOIN any_exc ae ON ae.finding_id = f.vulnerability_id
-ORDER BY f.vulnerability_id"""
+SQL_Q1_REGULAR_SCANNING = _display_sql("Q1")
+SQL_Q2_REMEDIATION_SLA = _display_sql("Q2")
+SQL_Q3_ESCALATION = _display_sql("Q3")
+SQL_Q4_EXCEPTION_GOVERNANCE = _display_sql("Q4")
 
 
-SQL_Q3_ESCALATION = f"""WITH RECURSIVE
-{_SCOPED_ASSETS},
-{_SLA},
-{_FINDINGS},
-{_EXCEPTIONS},
-{_BUSINESS_CALENDAR},
-overdue AS (
-    SELECT f.*
-    FROM findings_dl f
-    WHERE f.status NOT IN ('PATCHED', 'CLOSED')
-      AND f.remediation_deadline IS NOT NULL
-      AND :as_of > f.remediation_deadline
-),
-esc_latest AS (
-    SELECT e.*
-    FROM vuln_escalations e
-    WHERE e.escalation_id = (
-        SELECT e2.escalation_id FROM vuln_escalations e2
-        WHERE e2.vulnerability_id = e.vulnerability_id
-        ORDER BY e2.escalated_at DESC, e2.escalation_id DESC
-        LIMIT 1
-    )
-),
-calc AS (
-    SELECT
-        o.*,
-        CAST(julianday(:as_of) - julianday(o.remediation_deadline) AS INTEGER) AS days_overdue,
-        ve.exception_id AS valid_exception_id,
-        (SELECT b.d FROM bdays b WHERE b.d > date(o.remediation_deadline, '+1 day')
-         ORDER BY b.d LIMIT 1 OFFSET (:escalation_business_days - 1)) AS escalation_due_date,
-        e.escalation_id,
-        e.escalated_to,
-        e.escalated_at,
-        UPPER(e.status) AS escalation_status,
-        e.reviewed_by AS acknowledged_by,
-        e.reviewed_at AS acknowledged_at,
-        (SELECT b.d FROM bdays b WHERE b.d > substr(e.escalated_at, 1, 10)
-         ORDER BY b.d LIMIT 1 OFFSET (:escalation_ack_business_days - 1)) AS acknowledgement_due_date
-    FROM overdue o
-    LEFT JOIN valid_exc ve ON ve.finding_id = o.vulnerability_id
-    LEFT JOIN esc_latest e ON e.vulnerability_id = o.vulnerability_id
-)
-SELECT
-    vulnerability_id,
-    asset_id,
-    database_name,
-    cve_id,
-    severity,
-    is_kev,
-    status,
-    remediation_deadline,
-    days_overdue,
-    valid_exception_id,
-    asset_owner,
-    responsible_manager,
-    escalation_due_date,
-    escalation_id,
-    escalated_to,
-    escalated_at,
-    escalation_status,
-    acknowledged_by,
-    acknowledged_at,
-    acknowledgement_due_date,
-    CASE
-        WHEN valid_exception_id IS NOT NULL THEN 'NOT_REQUIRED_VALID_EXCEPTION'
-        WHEN responsible_manager IS NULL OR TRIM(responsible_manager) = '' THEN 'INCONCLUSIVE_NO_RESPONSIBLE_MANAGER'
-        WHEN escalation_id IS NULL AND :as_of > escalation_due_date THEN 'MISSING_ESCALATION'
-        WHEN escalation_id IS NULL THEN 'ESCALATION_DUE'
-        WHEN escalation_status IN ('WITHDRAWN', 'CANCELLED', 'REJECTED') THEN 'ESCALATION_NOT_ACTIVE'
-        WHEN LOWER(TRIM(escalated_to)) <> LOWER(TRIM(responsible_manager)) THEN 'WRONG_RECIPIENT'
-        WHEN substr(escalated_at, 1, 10) > escalation_due_date THEN 'ESCALATED_LATE'
-        WHEN acknowledged_by IS NOT NULL AND TRIM(acknowledged_by) <> '' AND acknowledged_at IS NOT NULL THEN 'ESCALATED_ACKNOWLEDGED'
-        WHEN :as_of > acknowledgement_due_date THEN 'ESCALATED_NOT_ACKNOWLEDGED'
-        ELSE 'ESCALATED_AWAITING_ACKNOWLEDGEMENT'
-    END AS escalation_result,
-    TRIM(
-        CASE WHEN valid_exception_id IS NULL AND escalation_id IS NULL
-             THEN 'no escalation on record (due ' || COALESCE(escalation_due_date, '?') || '); ' ELSE '' END ||
-        CASE WHEN escalation_id IS NOT NULL AND escalation_status IN ('WITHDRAWN', 'CANCELLED', 'REJECTED')
-             THEN 'latest escalation is ' || escalation_status || '; ' ELSE '' END ||
-        CASE WHEN escalation_id IS NOT NULL AND LOWER(TRIM(escalated_to)) <> LOWER(TRIM(COALESCE(responsible_manager, '')))
-             THEN 'sent to ' || escalated_to || ' instead of ' || COALESCE(responsible_manager, '?') || '; ' ELSE '' END ||
-        CASE WHEN escalation_id IS NOT NULL AND substr(escalated_at, 1, 10) > escalation_due_date
-             THEN 'escalated ' || substr(escalated_at, 1, 10) || ', after due date ' || escalation_due_date || '; ' ELSE '' END ||
-        CASE WHEN escalation_id IS NOT NULL AND (acknowledged_by IS NULL OR TRIM(acknowledged_by) = '')
-             THEN 'not acknowledged (due ' || COALESCE(acknowledgement_due_date, '?') || '); ' ELSE '' END,
-        '; '
-    ) AS issues
-FROM calc
-ORDER BY vulnerability_id"""
+# ==============================================================================
+# RULE EVALUATION (deterministic, in Python)
+# ==============================================================================
+
+_REMEDIATED = ("PATCHED", "CLOSED")
 
 
-SQL_Q4_EXCEPTION_GOVERNANCE = f"""WITH
-{_EXCEPTIONS}
-SELECT
-    exception_id,
-    finding_id,
-    asset_id,
-    severity,
-    is_kev,
-    finding_status,
-    exception_status,
-    requested_by,
-    requested_at,
-    approved_by,
-    approver_role,
-    approver_authorized,
-    approved_at,
-    compensating_control_required,
-    compensating_control,
-    expires_at,
-    duration_days,
-    days_to_expiry,
-    justification,
-    validity,
-    CASE
-        WHEN validity = 'EXPIRED' AND finding_status IN ('PATCHED', 'CLOSED') THEN 'EXPIRED_FINDING_REMEDIATED'
-        WHEN validity = 'REJECTED' THEN 'REJECTED_NOT_IN_EFFECT'
-        ELSE validity
-    END AS exception_result,
-    TRIM(
-        CASE WHEN exception_status = 'PENDING_APPROVAL' THEN 'awaiting approval decision; ' ELSE '' END ||
-        CASE WHEN exception_status IN ('APPROVED', 'EXPIRED') AND missing_approver = 1
-             THEN 'no approver recorded; ' ELSE '' END ||
-        CASE WHEN exception_status IN ('APPROVED', 'EXPIRED') AND missing_approver = 0 AND approver_authorized = 0
-             THEN 'approver ' || approved_by || ' is not on the authorised approver list; ' ELSE '' END ||
-        CASE WHEN exception_status IN ('APPROVED', 'EXPIRED') AND missing_approved_at = 1
-             THEN 'no approval timestamp; ' ELSE '' END ||
-        CASE WHEN compensating_control_required = 1 AND missing_compensating_control = 1
-             THEN 'compensating control required but missing; ' ELSE '' END ||
-        CASE WHEN expires_at IS NULL OR expires_at = '' THEN 'no expiry date; '
-             WHEN expires_at < :as_of THEN 'expired on ' || expires_at || '; ' ELSE '' END ||
-        CASE WHEN duration_days > :exception_max_days
-             THEN 'duration ' || duration_days || 'd exceeds ' || :exception_max_days || 'd limit; ' ELSE '' END,
-        '; '
-    ) AS issues
-FROM exc_eval
-ORDER BY exception_id"""
+def _d10(value: Any) -> str | None:
+    """ISO date part of a stored date/timestamp, or None."""
+    if value is None:
+        return None
+    s = str(value)[:10]
+    return s or None
+
+
+def _days_between(later: str | None, earlier: str | None) -> int | None:
+    if not later or not earlier:
+        return None
+    try:
+        return (datetime.date.fromisoformat(later) - datetime.date.fromisoformat(earlier)).days
+    except ValueError:
+        return None
+
+
+def _add_days(day: str | None, n: int | None) -> str | None:
+    if not day or n is None:
+        return None
+    try:
+        return (datetime.date.fromisoformat(day) + datetime.timedelta(days=int(n))).isoformat()
+    except ValueError:
+        return None
+
+
+def _nth_business_day_after(day: str | None, n: int) -> str | None:
+    """The n-th Monday-Friday date strictly after `day`."""
+    if not day:
+        return None
+    try:
+        cur = datetime.date.fromisoformat(day)
+    except ValueError:
+        return None
+    count = 0
+    while True:
+        cur += datetime.timedelta(days=1)
+        if cur.weekday() < 5:
+            count += 1
+            if count >= max(int(n), 1):
+                return cur.isoformat()
+
+
+def _blank(value: Any) -> bool:
+    return value is None or str(value).strip() == ""
+
+
+def _upper(value: Any) -> str | None:
+    return None if value is None else str(value).upper()
+
+
+def _in_scope(asset: dict[str, Any], targets: list[str]) -> bool:
+    if not targets:
+        return asset.get("in_scope") == 1
+    t = {x.lower() for x in targets}
+    return str(asset.get("database_name") or "").lower() in t or str(asset.get("asset_id") or "").lower() in t
+
+
+def _query(conn: sqlite3.Connection, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    validate_read_only_sql(sql)
+    return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def _evaluate_exceptions(rows: list[dict[str, Any]], p: dict[str, Any]) -> list[dict[str, Any]]:
+    as_of = p["as_of"]
+    max_days = p["exception_max_days"]
+    cc_required_sev = {s.upper() for s in json.loads(p["cc_required_severities"])}
+    out = []
+    for r in rows:
+        status = _upper(r["status"])
+        severity = _upper(r["severity"])
+        is_kev = int(r["is_kev"] or 0)
+        requested = _d10(r["requested_at"])
+        expires = _d10(r["expires_at"])
+        missing_approver = 1 if _blank(r["approved_by"]) else 0
+        missing_approved_at = 1 if _blank(r["approved_at"]) else 0
+        missing_cc = 1 if _blank(r["compensating_control"]) else 0
+        authorized = 1 if r["approver_role"] is not None else 0
+        cc_required = 1 if (severity in cc_required_sev or is_kev == 1) else 0
+        duration = _days_between(expires, requested)
+        to_expiry = _days_between(expires, as_of)
+
+        if r["linked_vulnerability_id"] is None:
+            validity = "ORPHAN_EXCEPTION"
+        elif status == "PENDING_APPROVAL":
+            validity = "PENDING_APPROVAL"
+        elif status == "REJECTED":
+            validity = "REJECTED"
+        elif status not in ("APPROVED", "EXPIRED"):
+            validity = "UNKNOWN_STATUS"
+        elif missing_approver:
+            validity = "APPROVED_WITHOUT_APPROVER"
+        elif not authorized:
+            validity = "UNAUTHORIZED_APPROVER"
+        elif missing_approved_at:
+            validity = "MISSING_APPROVAL_TIMESTAMP"
+        elif cc_required and missing_cc:
+            validity = "MISSING_COMPENSATING_CONTROL"
+        elif not expires:
+            validity = "MISSING_EXPIRY"
+        elif status == "EXPIRED" or expires < as_of:
+            validity = "EXPIRED"
+        elif duration is not None and duration > max_days:
+            validity = "DURATION_EXCEEDS_POLICY"
+        else:
+            validity = "VALID"
+
+        finding_status = _upper(r["finding_status"])
+        if validity == "EXPIRED" and finding_status in _REMEDIATED:
+            result = "EXPIRED_FINDING_REMEDIATED"
+        elif validity == "REJECTED":
+            result = "REJECTED_NOT_IN_EFFECT"
+        else:
+            result = validity
+
+        issues = []
+        approved_like = status in ("APPROVED", "EXPIRED")
+        if status == "PENDING_APPROVAL":
+            issues.append("awaiting approval decision")
+        if approved_like and missing_approver:
+            issues.append("no approver recorded")
+        if approved_like and not missing_approver and not authorized:
+            issues.append(f"approver {r['approved_by']} is not on the authorised approver list")
+        if approved_like and missing_approved_at:
+            issues.append("no approval timestamp")
+        if cc_required and missing_cc:
+            issues.append("compensating control required but missing")
+        if not expires:
+            issues.append("no expiry date")
+        elif expires < as_of:
+            issues.append(f"expired on {expires}")
+        if duration is not None and duration > max_days:
+            issues.append(f"duration {duration}d exceeds {max_days}d limit")
+
+        out.append({
+            "exception_id": r["exception_id"],
+            "finding_id": r["finding_id"],
+            "asset_id": r["asset_id"],
+            "severity": severity,
+            "is_kev": is_kev,
+            "finding_status": finding_status,
+            "exception_status": status,
+            "requested_by": r["requested_by"],
+            "requested_at": requested,
+            "approved_by": r["approved_by"],
+            "approver_role": r["approver_role"],
+            "approver_authorized": authorized,
+            "approved_at": r["approved_at"],
+            "compensating_control_required": cc_required,
+            "compensating_control": r["compensating_control"],
+            "expires_at": expires,
+            "duration_days": duration,
+            "days_to_expiry": to_expiry,
+            "justification": r["justification"],
+            "validity": validity,
+            "exception_result": result,
+            "issues": "; ".join(issues),
+        })
+    return out
+
+
+def _evaluate_findings(
+    vulns: list[dict[str, Any]], sla_rows: list[dict[str, Any]], p: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """In-scope, governed vulnerabilities with their SLA basis and remediation deadline."""
+    sla = {r["sla_key"]: r["sla_days"] for r in sla_rows}
+    governed = {s.upper() for s in json.loads(p["governed_severities"])}
+    targets = json.loads(p["scope_targets"])
+    out = []
+    for v in vulns:
+        if not _in_scope(v, targets):
+            continue
+        severity = _upper(v["severity"])
+        is_kev = int(v["is_kev"] or 0)
+        if severity not in governed and is_kev != 1:
+            continue
+        basis = "KEV" if is_kev == 1 else severity
+        sla_days = sla.get("KEV") if is_kev == 1 else sla.get(severity or "")
+        discovered = _d10(v["discovered_at"])
+        out.append({
+            **v,
+            "severity": severity,
+            "is_kev": is_kev,
+            "status": _upper(v["status"]),
+            "discovered_at": discovered,
+            "remediated_at": _d10(v["patched_at"]),
+            "sla_basis": basis,
+            "sla_days": sla_days,
+            "remediation_deadline": _add_days(discovered, sla_days) if sla_days is not None else None,
+        })
+    return out
+
+
+def _exception_index(exc_rows: list[dict[str, Any]]) -> tuple[dict[str, str], dict[str, str]]:
+    valid: dict[str, str] = {}
+    summary: dict[str, list[str]] = {}
+    for e in exc_rows:
+        fid = e["finding_id"]
+        if e["validity"] == "VALID" and (fid not in valid or e["exception_id"] < valid[fid]):
+            valid[fid] = e["exception_id"]
+        summary.setdefault(fid, []).append(f"{e['exception_id']} ({e['validity']})")
+    return valid, {k: ", ".join(v) for k, v in summary.items()}
+
+
+def _eval_q1(conn: sqlite3.Connection, p: dict[str, Any]) -> list[dict[str, Any]]:
+    targets = json.loads(p["scope_targets"])
+    max_age_for = {
+        "DAILY": p["daily_scan_max_age_days"],
+        "WEEKLY": p["weekly_scan_max_age_days"],
+        "MONTHLY": p["monthly_scan_max_age_days"],
+    }
+    assets: dict[str, dict[str, Any]] = {}
+    scans: dict[str, list[dict[str, Any]]] = {}
+    for r in _query(conn, SQL_ASSETS_AND_SCANS, p):
+        assets.setdefault(r["asset_id"], r)
+        if r["scan_id"] is not None and (_upper(r["scan_type"]) or "SCHEDULED") == "SCHEDULED":
+            scans.setdefault(r["asset_id"], []).append(r)
+
+    out = []
+    for asset_id in sorted(assets):
+        a = assets[asset_id]
+        if not _in_scope(a, targets):
+            continue
+        freq = _upper(a["scan_frequency"])
+        max_age = max_age_for.get(freq or "")
+        sched = scans.get(asset_id, [])
+        ok = sorted((s for s in sched if _upper(s["status"]) == "COMPLETED"), key=lambda s: s["start_time"])
+        latest = max(sched, key=lambda s: (s["start_time"], s["scan_id"])) if sched else None
+        last_success = ok[-1]["start_time"] if ok else None
+        gaps = [_days_between(_d10(b["start_time"]), _d10(a_["start_time"])) for a_, b in zip(ok, ok[1:])]
+        gaps = [g for g in gaps if g is not None]
+        max_gap = max(gaps) if gaps else None
+        days_since = _days_between(p["as_of"], _d10(last_success))
+        latest_status = _upper(latest["status"]) if latest else None
+
+        if max_age is None:
+            code = "INCONCLUSIVE_UNKNOWN_FREQUENCY"
+        elif not sched:
+            code = "NEVER_SCANNED"
+        elif latest_status != "COMPLETED" and (last_success is None or days_since > max_age):
+            code = "LATEST_SCAN_FAILED_AND_OVERDUE"
+        elif last_success is None:
+            code = "NO_SUCCESSFUL_SCAN"
+        elif days_since > max_age:
+            code = "SCAN_OVERDUE"
+        elif latest_status != "COMPLETED":
+            code = "LATEST_SCAN_FAILED"
+        elif max_gap is not None and max_gap > max_age:
+            code = "HISTORICAL_SCAN_GAP"
+        else:
+            code = "COMPLIANT"
+
+        out.append({
+            "asset_id": asset_id,
+            "database_name": a["database_name"],
+            "tier": a["tier"],
+            "scan_frequency": freq,
+            "max_scan_age_days": max_age,
+            "total_scheduled_scans": len(sched),
+            "successful_scans": len(ok),
+            "unsuccessful_scans": len(sched) - len(ok),
+            "latest_scan_id": latest["scan_id"] if latest else None,
+            "latest_scan_status": latest_status,
+            "latest_scan_at": latest["start_time"] if latest else None,
+            "last_successful_scan_at": last_success,
+            "days_since_successful_scan": days_since,
+            "next_scan_due": _add_days(_d10(last_success), max_age) if last_success and max_age is not None else None,
+            "max_historical_gap_days": max_gap,
+            "scan_result": code,
+        })
+    return out
+
+
+def _eval_q2(conn: sqlite3.Connection, p: dict[str, Any]) -> list[dict[str, Any]]:
+    as_of = p["as_of"]
+    findings = _evaluate_findings(_query(conn, SQL_VULNERABILITIES, p), _query(conn, SQL_SLA_POLICY, p), p)
+    valid_exc, exc_summary = _exception_index(_evaluate_exceptions(_query(conn, SQL_EXCEPTIONS, p), p))
+    out = []
+    for f in findings:
+        deadline, rem, status = f["remediation_deadline"], f["remediated_at"], f["status"]
+        remediated = status in _REMEDIATED
+        vid = f["vulnerability_id"]
+        if deadline is None:
+            overdue = None
+        elif remediated and rem and rem > deadline:
+            overdue = _days_between(rem, deadline)
+        elif not remediated and as_of > deadline:
+            overdue = _days_between(as_of, deadline)
+        else:
+            overdue = 0
+
+        if deadline is None:
+            code = "INCONCLUSIVE_NO_SLA"
+        elif remediated and rem is None:
+            code = "INCONCLUSIVE_MISSING_REMEDIATION_DATE"
+        elif remediated and rem <= deadline:
+            code = "REMEDIATED_ON_TIME"
+        elif remediated:
+            code = "REMEDIATED_LATE"
+        elif as_of <= deadline:
+            code = "WITHIN_SLA"
+        elif vid in valid_exc:
+            code = "OVERDUE_EXCEPTION_COVERED"
+        elif vid in exc_summary:
+            code = "OVERDUE_EXCEPTION_INVALID"
+        else:
+            code = "OVERDUE"
+
+        out.append({
+            "vulnerability_id": vid,
+            "asset_id": f["asset_id"],
+            "database_name": f["database_name"],
+            "cve_id": f["cve_id"],
+            "severity": f["severity"],
+            "is_kev": f["is_kev"],
+            "status": status,
+            "sla_basis": f["sla_basis"],
+            "sla_days": f["sla_days"],
+            "discovered_at": f["discovered_at"],
+            "remediation_deadline": deadline,
+            "remediated_at": rem,
+            "age_days": _days_between(rem if remediated and rem else as_of, f["discovered_at"]),
+            "days_to_deadline": _days_between(deadline, as_of),
+            "days_overdue": overdue,
+            "valid_exception_id": valid_exc.get(vid),
+            "exceptions_on_record": exc_summary.get(vid),
+            "sla_result": code,
+        })
+    return out
+
+
+def _eval_q3(conn: sqlite3.Connection, p: dict[str, Any]) -> list[dict[str, Any]]:
+    as_of = p["as_of"]
+    findings = _evaluate_findings(_query(conn, SQL_VULNERABILITIES, p), _query(conn, SQL_SLA_POLICY, p), p)
+    valid_exc, _ = _exception_index(_evaluate_exceptions(_query(conn, SQL_EXCEPTIONS, p), p))
+    latest_esc: dict[str, dict[str, Any]] = {}
+    for e in _query(conn, SQL_ESCALATIONS, p):
+        cur = latest_esc.get(e["vulnerability_id"])
+        if cur is None or (str(e["escalated_at"]), e["escalation_id"]) > (str(cur["escalated_at"]), cur["escalation_id"]):
+            latest_esc[e["vulnerability_id"]] = e
+
+    out = []
+    for f in findings:
+        deadline = f["remediation_deadline"]
+        if f["status"] in _REMEDIATED or deadline is None or not as_of > deadline:
+            continue
+        vid = f["vulnerability_id"]
+        manager = f["responsible_manager"]
+        valid = valid_exc.get(vid)
+        due = _nth_business_day_after(_add_days(deadline, 1), p["escalation_business_days"])
+        e = latest_esc.get(vid)
+        esc_status = _upper(e["status"]) if e else None
+        esc_day = _d10(e["escalated_at"]) if e else None
+        ack_due = _nth_business_day_after(esc_day, p["escalation_ack_business_days"]) if e else None
+        acknowledged = bool(e) and not _blank(e["reviewed_by"]) and e["reviewed_at"] is not None
+        wrong_to = bool(e) and str(e["escalated_to"]).strip().lower() != str(manager or "").strip().lower()
+
+        if valid:
+            code = "NOT_REQUIRED_VALID_EXCEPTION"
+        elif _blank(manager):
+            code = "INCONCLUSIVE_NO_RESPONSIBLE_MANAGER"
+        elif not e and due and as_of > due:
+            code = "MISSING_ESCALATION"
+        elif not e:
+            code = "ESCALATION_DUE"
+        elif esc_status in ("WITHDRAWN", "CANCELLED", "REJECTED"):
+            code = "ESCALATION_NOT_ACTIVE"
+        elif wrong_to:
+            code = "WRONG_RECIPIENT"
+        elif due and esc_day and esc_day > due:
+            code = "ESCALATED_LATE"
+        elif acknowledged:
+            code = "ESCALATED_ACKNOWLEDGED"
+        elif ack_due and as_of > ack_due:
+            code = "ESCALATED_NOT_ACKNOWLEDGED"
+        else:
+            code = "ESCALATED_AWAITING_ACKNOWLEDGEMENT"
+
+        issues = []
+        if not valid and not e:
+            issues.append(f"no escalation on record (due {due or '?'})")
+        if e and esc_status in ("WITHDRAWN", "CANCELLED", "REJECTED"):
+            issues.append(f"latest escalation is {esc_status}")
+        if e and wrong_to:
+            issues.append(f"sent to {e['escalated_to']} instead of {manager or '?'}")
+        if e and due and esc_day and esc_day > due:
+            issues.append(f"escalated {esc_day}, after due date {due}")
+        if e and _blank(e["reviewed_by"]):
+            issues.append(f"not acknowledged (due {ack_due or '?'})")
+
+        out.append({
+            "vulnerability_id": vid,
+            "asset_id": f["asset_id"],
+            "database_name": f["database_name"],
+            "cve_id": f["cve_id"],
+            "severity": f["severity"],
+            "is_kev": f["is_kev"],
+            "status": f["status"],
+            "remediation_deadline": deadline,
+            "days_overdue": _days_between(as_of, deadline),
+            "valid_exception_id": valid,
+            "asset_owner": f["asset_owner"],
+            "responsible_manager": manager,
+            "escalation_due_date": due,
+            "escalation_id": e["escalation_id"] if e else None,
+            "escalated_to": e["escalated_to"] if e else None,
+            "escalated_at": e["escalated_at"] if e else None,
+            "escalation_status": esc_status,
+            "acknowledged_by": e["reviewed_by"] if e else None,
+            "acknowledged_at": e["reviewed_at"] if e else None,
+            "acknowledgement_due_date": ack_due,
+            "escalation_result": code,
+            "issues": "; ".join(issues),
+        })
+    return out
+
+
+def _eval_q4(conn: sqlite3.Connection, p: dict[str, Any]) -> list[dict[str, Any]]:
+    return _evaluate_exceptions(_query(conn, SQL_EXCEPTIONS, p), p)
+
+
+CHECK_EVALUATORS = {"Q1": _eval_q1, "Q2": _eval_q2, "Q3": _eval_q3, "Q4": _eval_q4}
 
 
 # ==============================================================================
@@ -903,6 +962,7 @@ def run_check(conn: sqlite3.Connection, check_id: str, params: dict[str, Any]) -
         "short_title": check["short_title"],
         "requirement": check["requirement"],
         "sql": sql,
+        "queries": list(CHECK_QUERIES[check_id]),
         "params": params,
         "executed_at": executed_at,
         "id_column": check["id_column"],
@@ -915,9 +975,7 @@ def run_check(conn: sqlite3.Connection, check_id: str, params: dict[str, Any]) -
         missing = _missing_tables(conn, _required_tables()[check_id])
         if missing:
             raise LookupError(f"Required table(s) missing: {', '.join(missing)}")
-        validate_read_only_sql(sql)
-        cur = conn.execute(sql, params)
-        rows = [dict(r) for r in cur.fetchall()]
+        rows = CHECK_EVALUATORS[check_id](conn, params)
     except Exception as exc:  # explicit INCONCLUSIVE on any execution problem
         return {
             **base,

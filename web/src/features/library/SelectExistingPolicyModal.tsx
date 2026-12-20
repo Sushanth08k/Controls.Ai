@@ -20,6 +20,8 @@ interface SelectExistingPolicyModalProps {
   currentControlId?: string;
   currentPolicyId?: string | null;
   themeColor?: 'emerald' | 'blue';
+  /** Noun used in headings and buttons; archival uses the default "Policy". */
+  documentLabel?: string;
 }
 
 export const SelectExistingPolicyModal: React.FC<SelectExistingPolicyModalProps> = ({
@@ -29,7 +31,9 @@ export const SelectExistingPolicyModal: React.FC<SelectExistingPolicyModalProps>
   currentControlId,
   currentPolicyId,
   themeColor = 'emerald',
+  documentLabel = 'Policy',
 }) => {
+  const docLower = documentLabel.toLowerCase();
   const [policies, setPolicies] = useState<UploadedPolicyDTO[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
   const [search, setSearch] = useState<string>('');
@@ -118,7 +122,7 @@ export const SelectExistingPolicyModal: React.FC<SelectExistingPolicyModalProps>
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold tracking-tight">Select Existing Policy Document</h3>
+                <h3 className="text-base font-bold tracking-tight">Select Existing {documentLabel}</h3>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-white/20 text-white font-medium border border-white/30">
                   {policies.length} {policies.length === 1 ? 'doc' : 'docs'} available
                 </span>
@@ -232,12 +236,12 @@ export const SelectExistingPolicyModal: React.FC<SelectExistingPolicyModalProps>
               <div className="w-12 h-12 rounded-full bg-slate-100 text-slate-400 flex items-center justify-center mx-auto">
                 <FileText className="w-6 h-6" />
               </div>
-              <h4 className="text-sm font-semibold text-slate-900">No Policy Documents Found</h4>
+              <h4 className="text-sm font-semibold text-slate-900">No {documentLabel === 'Policy' ? 'Policy Documents' : `${documentLabel}s`} Found</h4>
               <p className="text-xs text-slate-500 max-w-sm mx-auto">
                 {search
-                  ? `No policy documents matched "${search}". Try searching by another keyword or reset the filter.`
+                  ? `No ${documentLabel === 'Policy' ? 'policy documents' : `${docLower}s`} matched "${search}". Try searching by another keyword or reset the filter.`
                   : filterType === 'MATCHING' && currentControlId
-                  ? `No documents specifically tagged for control ${currentControlId}. Click "All" above to select from any uploaded policy.`
+                  ? `No documents specifically tagged for control ${currentControlId}. Click "All" above to select from any uploaded ${documentLabel === 'Policy' ? 'policy' : 'document'}.`
                   : 'No uploaded policies are currently available in the compliance library.'}
               </p>
               {(search || filterType !== 'ALL') && (
@@ -372,7 +376,7 @@ export const SelectExistingPolicyModal: React.FC<SelectExistingPolicyModalProps>
                         }`}
                       >
                         <Check className="w-3.5 h-3.5" />
-                        <span>{isSelected ? 'Selected' : 'Use Policy'}</span>
+                        <span>{isSelected ? 'Selected' : documentLabel === 'Policy' ? 'Use Policy' : 'Use Document'}</span>
                       </button>
                     </div>
                   </div>

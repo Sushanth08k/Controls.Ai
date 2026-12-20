@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { RunItemDTO, ControlDefinitionDTO, UserSessionDTO } from '../../types';
 import { StatusPill } from '../../components/StatusPill';
-import { ArchetypeBadge } from '../../components/ArchetypeBadge';
 import { fetchRunAudit, resumeInteractiveRun, getPolicyDocumentFileUrl } from '../../api/client';
 import { ArchivalExecutionModal } from '../library/ArchivalExecutionModal';
 import { VulnerabilityExecutionModal } from '../library/VulnerabilityExecutionModal';
@@ -21,6 +20,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  XCircle,
 } from 'lucide-react';
 
 interface RunsPageProps {
@@ -48,6 +48,8 @@ export const RunsPage: React.FC<RunsPageProps> = ({
   const [resumeStage, setResumeStage] = useState<'EVALUATED' | 'ARCHIVED' | 'VERIFIED' | 'APPROVED' | 'CLEANED' | 'COMPLETED' | undefined>(undefined);
   // Test (evaluation) runs are prefixed TEST- and reopen into the read-only result view
   const isEvaluationRun = (runId?: string | null) => Boolean(runId && runId.startsWith('TEST-'));
+  // Vulnerability management control (CTL-VULN-001) runs have their own result model
+  const isVulnRun = (r: RunItemDTO) => r.control_id.toLowerCase().includes('vuln');
 
   const getStageFromSteps = (
     steps: any[] = [],
@@ -129,6 +131,10 @@ export const RunsPage: React.FC<RunsPageProps> = ({
 
   const formatStepName = (stepName: string): string => {
     const map: Record<string, string> = {
+      REVIEW_EXECUTION: 'Review Checks Executed',
+      REVIEW_RERUN: 'Review Checks Re-run',
+      VULN_APPROVAL: 'Approval Decision',
+      FINAL_RESULT: 'Final Result',
       EVALUATION: 'Data Checked',
       COPY_TO_ARCHIVE: 'Archive Created',
       ARCHIVE: 'Archive Created',
@@ -215,8 +221,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
                 <th className="py-3 pl-4 pr-1.5 w-auto whitespace-nowrap">Run ID</th>
-                <th className="py-3 pl-1.5 pr-4 w-[240px]">Control ID</th>
-                <th className="py-3 px-3 w-[160px] whitespace-nowrap">Testing Method</th>
+                <th className="py-3 pl-1.5 pr-4 min-w-[300px]">Control ID</th>
                 <th className="py-3 px-3 w-[110px]">Status</th>
                 <th className="py-3 px-3 min-w-[200px]">Data Checked</th>
                 <th className="py-3 px-3 w-[180px] whitespace-nowrap">Started</th>
@@ -238,7 +243,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                     >
                       <td className="py-3 pl-4 pr-1.5 font-mono text-slate-800 font-semibold whitespace-nowrap">{r.run_id}</td>
                       <td className="py-3 pl-1.5 pr-4">
-                        <div className="font-mono text-blue-600 font-bold break-words">{r.control_id}</div>
+                        <div className={`font-mono font-bold break-words ${isVulnRun(r) ? 'text-blue-600' : 'text-emerald-700'}`}>{r.control_id}</div>
                         {matchedCtrl && (
                           <div className="text-[11px] text-slate-500 break-words whitespace-normal leading-snug mt-0.5" title={matchedCtrl.title}>
                             {matchedCtrl.title}
@@ -246,17 +251,20 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                         )}
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
-                        <ArchetypeBadge archetype={r.archetype} />
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <StatusPill status={r.status} />
+                        <StatusPill status={isVulnRun(r) && r.test_result ? r.test_result : r.status} />
                       </td>
                       <td className="py-3 px-3 text-slate-600 font-medium">
-                        <div className="truncate max-w-[320px]" title={r.targets.join(', ') || 'Default'}>
-                          {r.targets.join(', ') || 'Default'}
-                        </div>
+                        {isVulnRun(r) ? (
+                          <div className="truncate max-w-[320px]" title="bank_core.db [db_vulnerabilities]">
+                            bank_core.db [db_vulnerabilities]
+                          </div>
+                        ) : (
+                          <div className="truncate max-w-[320px]" title={r.targets.join(', ') || 'Default'}>
+                            {r.targets.join(', ') || 'Default'}
+                          </div>
+                        )}
                         {(r.policy_filename || r.policy_used?.filename) && (
-                          <div className="text-[10px] text-slate-500 font-mono truncate max-w-[300px] flex items-center gap-1 mt-0.5" title={`Policy: ${r.policy_filename || r.policy_used?.filename}`}>
+                          <div className="text-[10px] text-slate-500 font-mono truncate max-w-[300px] flex items-center gap-1 mt-0.5" title={`${isVulnRun(r) ? 'Control document' : 'Policy'}: ${r.policy_filename || r.policy_used?.filename}`}>
                             <FileText className="w-2.5 h-2.5 text-blue-500 shrink-0" />
                             <span className="truncate">{r.policy_filename || r.policy_used?.filename}</span>
                           </div>
@@ -312,7 +320,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                     {/* Expandable Persistent Audit Inspection Drawer */}
                     {isExpanded && (
                       <tr className="bg-slate-50/70 border-b border-slate-200">
-                        <td colSpan={7} className="p-5">
+                        <td colSpan={6} className="p-5">
                           {loadingAudit && (
                             <div className="flex items-center justify-center py-8 gap-2 text-slate-500 text-xs">
                               <Loader2 className="w-4 h-4 animate-spin text-blue-600" />
@@ -329,8 +337,16 @@ export const RunsPage: React.FC<RunsPageProps> = ({
 
                           {!loadingAudit && auditData && (
                             <div className="space-y-5 text-slate-800">
+                              {isVulnRun(r) && (
+                                <VulnRunSummary
+                                  run={r}
+                                  audit={auditData}
+                                  readOnly={isAuditor(currentUser)}
+                                  onOpen={() => handleResumeRun(r)}
+                                />
+                              )}
                               {/* Resume Action Banner */}
-                              {(() => {
+                              {!isVulnRun(r) && (() => {
                                 const stage = getStageFromSteps(auditData.steps || [], r.status);
                                 const stageInfo = getStageDisplay(stage);
                                 return (
@@ -374,6 +390,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                                 );
                               })()}
                               {/* Header metrics card */}
+                              {!isVulnRun(r) && (
                               <div className="bg-white rounded-lg p-4 border border-slate-200 shadow-2xs grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
                                 <div>
                                   <span className="text-slate-500 block text-[11px]">Control & Run</span>
@@ -408,6 +425,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                                   <span className="block text-slate-500 text-[10px]">Database Target</span>
                                 </div>
                               </div>
+                              )}
 
                               {/* Policy Used Historical Audit Card (shown only when recorded) */}
                               {(auditData.policy_used || r.policy_used) && (() => {
@@ -418,7 +436,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                                     <div>
                                       <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                                        Policy Used
+                                        {isVulnRun(r) ? 'Control Document' : 'Policy Used'}
                                       </span>
                                       <div className="mt-1">
                                         <div className="flex items-center gap-1.5 font-bold text-slate-900 font-mono text-xs">
@@ -428,7 +446,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                                           </code>
                                         </div>
                                         <div className="text-[11px] text-slate-500 font-mono mt-1">
-                                          Policy ID: <span className="font-semibold text-slate-700">{pol.policy_id}</span>
+                                          {isVulnRun(r) ? 'Document ID' : 'Policy ID'}: <span className="font-semibold text-slate-700">{pol.policy_id}</span>
                                         </div>
                                       </div>
                                     </div>
@@ -467,7 +485,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                                     <div className="mt-3 pt-3 border-t border-slate-100 animate-in fade-in duration-200">
                                       <div className="flex items-center justify-between mb-1.5">
                                         <span className="text-[10px] uppercase font-bold text-slate-500 font-mono tracking-wider">
-                                          Extracted Policy Content ({pol.filename})
+                                          Extracted {isVulnRun(r) ? 'Control Text' : 'Policy Content'} ({pol.filename})
                                         </span>
                                         <span className="text-[10px] text-slate-400 font-mono">
                                           ID: {pol.policy_id}
@@ -556,6 +574,27 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                                     ))}
                                     {/* Next Step / Action Step */}
                                     {(() => {
+                                      if (isVulnRun(r)) {
+                                        if (r.status === 'completed' || isAuditor(currentUser)) return null;
+                                        return (
+                                          <div
+                                            onClick={() => handleResumeRun(r)}
+                                            className="p-2.5 rounded bg-blue-50/80 border-2 border-dashed border-blue-400 flex items-start gap-2.5 hover:bg-blue-100/70 cursor-pointer transition-all group"
+                                            title="Continue this run"
+                                          >
+                                            <div className="mt-0.5 shrink-0">
+                                              <Play className="w-4 h-4 fill-blue-600 text-blue-600 group-hover:scale-110 transition-transform" />
+                                            </div>
+                                            <div className="text-xs leading-tight">
+                                              <div className="font-bold text-blue-900 font-mono text-[11px] flex items-center gap-1.5">
+                                                <span>{vulnStageInfo(r.stage).nextAction}</span>
+                                                <span className="bg-blue-600 text-white text-[9px] px-1.5 py-0.2 rounded font-sans font-bold uppercase">NEXT</span>
+                                              </div>
+                                              <div className="text-[10px] text-blue-700 mt-0.5 font-sans font-medium">Click to continue this run →</div>
+                                            </div>
+                                          </div>
+                                        );
+                                      }
                                       const stage = getStageFromSteps(auditData.steps || [], r.status);
                                       if (stage === 'CLEANED') return null;
                                       const stageInfo = getStageDisplay(stage);
@@ -699,3 +738,113 @@ export const RunsPage: React.FC<RunsPageProps> = ({
   );
 };
 
+
+// ==============================================================================
+// Vulnerability management control (CTL-VULN-001) run presentation
+// ==============================================================================
+
+function vulnStageInfo(stage?: string | null): { label: string; text: string; nextAction: string } {
+  switch ((stage || '').toUpperCase()) {
+    case 'EVALUATED':
+      return { label: 'Review complete', text: 'All checks were evaluated. Approval has not been requested yet.', nextAction: 'Continue to Approval' };
+    case 'APPROVAL_PENDING':
+      return { label: 'Awaiting approval', text: 'Proposed escalations are waiting for an approver.', nextAction: 'Open Approval' };
+    case 'APPLIED':
+      return { label: 'Approved', text: 'Approval recorded. The final result has not been produced yet.', nextAction: 'Produce Final Result' };
+    default:
+      return { label: 'In progress', text: 'This run has not finished.', nextAction: 'Resume Run' };
+  }
+}
+
+const VulnRunSummary: React.FC<{ run: RunItemDTO; audit: any; readOnly: boolean; onOpen: () => void }> = ({ run, audit, readOnly, onOpen }) => {
+  const meta = audit?.run?.metadata || {};
+  const result = meta.control_result || null;
+  const verdict: string | null = run.test_result || result?.overall_result || null;
+  const checks: any[] = meta.review_snapshot?.checks || [];
+  const recordsEvaluated = checks.reduce((n, c) => n + (c.records_evaluated || 0), 0);
+  const requirements: any[] = result?.requirements || checks.map((c) => ({ id: c.id, short_title: c.short_title, result: c.status }));
+  const nPass = requirements.filter((x) => x.result === 'PASS').length;
+  const nFail = requirements.filter((x) => x.result === 'FAIL').length;
+  const nInc = requirements.filter((x) => x.result === 'INCONCLUSIVE').length;
+  const finished = Boolean(verdict) && run.status === 'completed';
+  const stageInfo = vulnStageInfo(run.stage || meta.stage);
+
+  const theme = !finished
+    ? { box: 'bg-gradient-to-r from-blue-50 via-indigo-50 to-emerald-50 border-blue-200/90', icon: 'bg-blue-600' }
+    : verdict === 'PASS'
+    ? { box: 'bg-emerald-50 border-emerald-300', icon: 'bg-emerald-600' }
+    : verdict === 'FAIL'
+    ? { box: 'bg-rose-50 border-rose-300', icon: 'bg-rose-600' }
+    : { box: 'bg-amber-50 border-amber-300', icon: 'bg-amber-500' };
+
+  return (
+    <>
+      <div className={`border rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-2xs ${theme.box}`}>
+        <div className="flex items-center gap-3">
+          <div className={`w-9 h-9 rounded-lg flex items-center justify-center text-white shrink-0 shadow-xs ${theme.icon}`}>
+            {!finished ? <Play className="w-4 h-4 fill-white ml-0.5" /> : verdict === 'PASS' ? <CheckCircle2 className="w-5 h-5" /> : verdict === 'FAIL' ? <XCircle className="w-5 h-5" /> : <AlertCircle className="w-5 h-5" />}
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h4 className="font-bold text-slate-900 text-xs">{finished ? `Control ${verdict === 'PASS' ? 'Passed' : verdict === 'FAIL' ? 'Failed' : 'Inconclusive'}` : 'Control Test In Progress'}</h4>
+              {finished ? <StatusPill status={verdict as string} /> : (
+                <span className="px-2 py-0.5 rounded text-[10px] font-bold border uppercase bg-blue-100 text-blue-800 border-blue-300">{stageInfo.label}</span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-600 mt-0.5">
+              {finished
+                ? `${requirements.length} requirement(s) tested as of ${result?.as_of || meta.as_of}: ${nPass} passed, ${nFail} failed${nInc ? `, ${nInc} inconclusive` : ''}.`
+                : stageInfo.text}
+            </p>
+          </div>
+        </div>
+        {readOnly && !finished ? (
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 text-slate-500 text-xs font-semibold border border-slate-200 shrink-0">
+            <Eye className="w-3.5 h-3.5 text-slate-400" />
+            <span>Auditor Read-Only</span>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onOpen}
+            className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-white font-semibold text-xs shadow-xs transition-all hover:shadow-sm cursor-pointer shrink-0 ${
+              finished ? 'bg-emerald-700 hover:bg-emerald-800' : 'bg-blue-600 hover:bg-blue-700'
+            }`}
+          >
+            {finished ? <ShieldCheck className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5 fill-white" />}
+            <span>{finished ? 'View Result' : stageInfo.nextAction} →</span>
+          </button>
+        )}
+      </div>
+
+      <div className="bg-white rounded-lg p-4 border border-slate-200 shadow-2xs grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
+        <div>
+          <span className="text-slate-500 block text-[11px]">Control & Run</span>
+          <div className="flex flex-col gap-0.5 mt-0.5">
+            <span className="font-mono text-xs font-bold text-blue-700 whitespace-nowrap">{run.control_id}</span>
+            <span className="font-mono text-[11px] font-semibold text-slate-800 whitespace-nowrap">{run.run_id}</span>
+          </div>
+        </div>
+        <div>
+          <span className="text-slate-500 block text-[11px]">Test Result</span>
+          <div className="mt-0.5">
+            {finished ? <StatusPill status={verdict as string} /> : <span className="font-semibold text-blue-700">{stageInfo.label}</span>}
+          </div>
+        </div>
+        <div>
+          <span className="text-slate-500 block text-[11px]">Requirements Tested</span>
+          <span className="font-semibold text-slate-700">
+            {requirements.length}: <span className="text-emerald-700">{nPass} passed</span>, <span className="text-rose-700">{nFail} failed</span>
+            {nInc ? <span className="text-amber-700">, {nInc} inconclusive</span> : null}
+          </span>
+          <span className="block text-slate-500 text-[10px]">Records evaluated: {recordsEvaluated}</span>
+        </div>
+        <div>
+          <span className="text-slate-500 block text-[11px]">Data Source</span>
+          <span className="font-mono text-slate-700 text-[11px]">bank_core.db [db_vulnerabilities]</span>
+        </div>
+      </div>
+
+    </>
+  );
+};

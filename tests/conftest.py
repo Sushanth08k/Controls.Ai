@@ -11,6 +11,64 @@ if str(ROOT) not in sys.path:
 
 AS_OF = datetime.date(2026, 12, 20)
 
+# Three control texts that drive the seeded data to each outcome (no scope line; only thresholds differ).
+LENIENT_TEXT = """VULNERABILITY MANAGEMENT STANDARD - LENIENT
+1. Critical vulnerabilities must be remediated within 30 days of identification.
+2. High vulnerabilities must be remediated within 90 days.
+3. Medium vulnerabilities must be remediated within 120 days.
+4. Low vulnerabilities must be remediated within 180 days.
+5. Known Exploited Vulnerabilities (KEV) must be remediated within 30 days.
+6. Daily-scanned assets must have a successful scan within 3 days.
+7. Weekly-scanned assets must have a successful scan within 14 days.
+8. Exceptions require approval and a compensating control and expire within 120 days.
+9. SLA breaches escalated to the asset owner's manager within 3 business days."""
+
+STANDARD_TEXT = """VULNERABILITY MANAGEMENT STANDARD - STANDARD
+1. Critical vulnerabilities must be remediated within 14 days of identification.
+2. High vulnerabilities must be remediated within 30 days.
+3. Medium vulnerabilities must be remediated within 90 days.
+4. Low vulnerabilities must be remediated within 120 days.
+5. Known Exploited Vulnerabilities (KEV) must be remediated within 7 days.
+6. Daily-scanned assets must have a successful scan within 3 days.
+7. Weekly-scanned assets must have a successful scan within 7 days.
+8. Exceptions require approval and a compensating control and expire within 90 days.
+9. SLA breaches escalated to the asset owner's manager within 2 business days."""
+
+# Some requirements pass, overall FAIL; escalation has passing and failing records.
+TARGETED_TEXT = """VULNERABILITY MANAGEMENT STANDARD - TARGETED
+1. Critical vulnerabilities must be remediated within 14 days of identification.
+2. High vulnerabilities must be remediated within 30 days.
+3. Medium vulnerabilities must be remediated within 30 days.
+4. Low vulnerabilities must be remediated within 120 days.
+5. Known Exploited Vulnerabilities (KEV) must be remediated within 7 days.
+6. Daily-scanned assets must have a successful scan within 3 days.
+7. Weekly-scanned assets must have a successful scan within 7 days.
+8. Exceptions require approval and a compensating control and expire within 90 days.
+9. SLA breaches escalated to the asset owner's manager within 2 business days."""
+
+# All four requirements fail, but every check still has passing records.
+TIGHTENED_TEXT = """VULNERABILITY MANAGEMENT STANDARD - TIGHTENED
+1. Critical vulnerabilities must be remediated within 14 days of identification.
+2. High vulnerabilities must be remediated within 30 days.
+3. Medium vulnerabilities must be remediated within 30 days.
+4. Low vulnerabilities must be remediated within 120 days.
+5. Known Exploited Vulnerabilities (KEV) must be remediated within 7 days.
+6. Daily-scanned assets must have a successful scan within 2 days.
+7. Weekly-scanned assets must have a successful scan within 3 days.
+8. Exceptions require approval and a compensating control and expire within 65 days.
+9. SLA breaches escalated to the asset owner's manager within 2 business days."""
+
+STRICT_TEXT = """VULNERABILITY MANAGEMENT STANDARD - STRICT
+1. Critical vulnerabilities must be remediated within 3 days of identification.
+2. High vulnerabilities must be remediated within 7 days.
+3. Medium vulnerabilities must be remediated within 14 days.
+4. Low vulnerabilities must be remediated within 30 days.
+5. Known Exploited Vulnerabilities (KEV) must be remediated within 1 days.
+6. Daily-scanned assets must have a successful scan within 1 days.
+7. Weekly-scanned assets must have a successful scan within 3 days.
+8. Exceptions require approval and a compensating control and expire within 30 days.
+9. SLA breaches escalated to the asset owner's manager within 1 business day."""
+
 
 def build_seeded_db(path: Path, as_of: datetime.date = AS_OF) -> Path:
     """Create an isolated bank_core.db containing only the vulnerability tables, seeded for `as_of`."""

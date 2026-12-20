@@ -301,68 +301,74 @@ def generate_vuln_seed_data(ref_date: datetime.date | None = None) -> dict[str, 
     def d(days_ago: int) -> str:
         return (ref_date - datetime.timedelta(days=days_ago)).isoformat()
 
+    def age(days: int) -> str:
+        """Date that is `days` days before the evaluation date (= ref_date + 1). Negative = future."""
+        return d(days - 1)
+
+    # Scheduled scans: daily-scanned assets last scanned 2 days ago, weekly-scanned 5 days ago, with
+    # one prior successful scan each (gap 1 day / 7 days). legacy-vault also has an older failed scan.
+    #   daily <= 1 day, weekly <= 3 days  (strict)   -> scans overdue
+    #   daily <= 3 days, weekly <= 7 days (standard) -> compliant
     assets = [
-        ("AST-001", "core_banking_sim", "Tier 1", "db_admin_core", "eng_dir_payments", 1, 1, "DAILY", d(0)),
-        ("AST-002", "vuln_target", "Tier 1", "sec_ops_team", "ciso_direct", 1, 1, "DAILY", d(0)),
-        ("AST-003", "payments-db", "Tier 1", "payments_lead", "vp_engineering", 1, 0, "DAILY", d(0)),
-        ("AST-004", "customer-data-store", "Tier 2", "crm_data_owner", "head_data_ops", 1, 0, "WEEKLY", d(3)),
-        ("AST-005", "auth-db", "Tier 1", "identity_team", "head_cyber_sec", 1, 1, "DAILY", d(0)),
-        ("AST-006", "reporting-replica", "Tier 2", "analytics_lead", "vp_analytics", 1, 0, "WEEKLY", None),  # Defect: Never scanned
-        ("AST-007", "legacy-vault", "Tier 1", "vault_admin", "ciso_direct", 1, 1, "DAILY", d(4)),  # Defect: Failed scan & stale
+        ("AST-001", "core_banking_sim", "Tier 1", "db_admin_core", "eng_dir_payments", 1, 1, "DAILY", age(2)),
+        ("AST-002", "vuln_target", "Tier 1", "sec_ops_team", "ciso_direct", 1, 1, "DAILY", age(2)),
+        ("AST-003", "payments-db", "Tier 1", "payments_lead", "vp_engineering", 1, 0, "DAILY", age(2)),
+        ("AST-004", "customer-data-store", "Tier 2", "crm_data_owner", "head_data_ops", 1, 0, "WEEKLY", age(5)),
+        ("AST-005", "auth-db", "Tier 1", "identity_team", "head_cyber_sec", 1, 1, "DAILY", age(2)),
+        ("AST-006", "reporting-replica", "Tier 2", "analytics_lead", "vp_analytics", 1, 0, "WEEKLY", age(5)),
+        ("AST-007", "legacy-vault", "Tier 1", "vault_admin", "ciso_direct", 1, 1, "DAILY", age(2)),
     ]
 
+    def scan(scan_id: str, asset: str, name: str, days: int, status: str = "COMPLETED", kind: str = "SCHEDULED") -> tuple:
+        day = age(days)
+        return (scan_id, asset, name, f"{day}T02:00:00Z", f"{day}T02:25:00Z", status, 1, kind)
+
+    daily, weekly = "Daily Automated Vulnerability Scan", "Weekly Security Assessment"
     # (scan_id, asset_id, scan_name, start_time, end_time, status, assets_scanned, scan_type)
     scan_runs = [
-        ("SCAN-001", "AST-001", "Daily Automated Vulnerability Scan", f"{d(0)}T02:00:00Z", f"{d(0)}T02:20:00Z", "COMPLETED", 1, "SCHEDULED"),
-        ("SCAN-002", "AST-002", "Daily Automated Vulnerability Scan", f"{d(0)}T02:30:00Z", f"{d(0)}T02:50:00Z", "COMPLETED", 1, "SCHEDULED"),
-        ("SCAN-003", "AST-003", "Daily Automated Vulnerability Scan", f"{d(0)}T03:00:00Z", f"{d(0)}T03:15:00Z", "COMPLETED", 1, "SCHEDULED"),
-        ("SCAN-004", "AST-004", "Weekly Security Assessment", f"{d(3)}T04:00:00Z", f"{d(3)}T04:45:00Z", "COMPLETED", 1, "SCHEDULED"),
-        ("SCAN-005", "AST-005", "Daily Automated Vulnerability Scan", f"{d(0)}T01:00:00Z", f"{d(0)}T01:25:00Z", "COMPLETED", 1, "SCHEDULED"),
-        ("SCAN-007", "AST-007", "Daily Scheduled Assessment", f"{d(4)}T05:00:00Z", f"{d(4)}T05:05:00Z", "FAILED", 1, "SCHEDULED"),  # Defect: Scan failed, daily scanning overdue
-        # Prior scheduled scans (history for the consecutive-gap test; no gap defects)
-        ("SCAN-008", "AST-001", "Daily Automated Vulnerability Scan", f"{d(1)}T02:00:00Z", f"{d(1)}T02:18:00Z", "COMPLETED", 1, "SCHEDULED"),
-        ("SCAN-009", "AST-004", "Weekly Security Assessment", f"{d(10)}T04:00:00Z", f"{d(10)}T04:40:00Z", "COMPLETED", 1, "SCHEDULED"),
-        # Post-remediation verification rescans named in the original evidence text of VULN-005 / VULN-006
-        ("SCAN-VERIFY-3100", "AST-004", "Post-Remediation Verification Scan", f"{d(7)}T16:00:00Z", f"{d(7)}T16:12:00Z", "COMPLETED", 1, "VERIFICATION"),
-        ("SCAN-VERIFY-4015", "AST-001", "Post-Remediation Verification Scan", f"{d(12)}T15:00:00Z", f"{d(12)}T15:20:00Z", "COMPLETED", 1, "VERIFICATION"),
+        scan("SCAN-001", "AST-001", daily, 2), scan("SCAN-008", "AST-001", daily, 3),
+        scan("SCAN-002", "AST-002", daily, 2), scan("SCAN-010", "AST-002", daily, 3),
+        scan("SCAN-003", "AST-003", daily, 2), scan("SCAN-011", "AST-003", daily, 3),
+        scan("SCAN-004", "AST-004", weekly, 5), scan("SCAN-009", "AST-004", weekly, 12),
+        scan("SCAN-005", "AST-005", daily, 2), scan("SCAN-012", "AST-005", daily, 3),
+        scan("SCAN-006", "AST-006", weekly, 5), scan("SCAN-013", "AST-006", weekly, 12),
+        scan("SCAN-007", "AST-007", daily, 2), scan("SCAN-014", "AST-007", daily, 3, "FAILED"), scan("SCAN-015", "AST-007", daily, 4),
+        # Post-remediation rescans for VULN-005 / VULN-006 (kept for evidence; not part of the scanning check)
+        scan("SCAN-VERIFY-3100", "AST-004", "Post-Remediation Verification Scan", 30, kind="VERIFICATION"),
+        scan("SCAN-VERIFY-4015", "AST-001", "Post-Remediation Verification Scan", 35, kind="VERIFICATION"),
     ]
 
-    # Tickets:
-    # VULN-001, VULN-002, VULN-004 intentionally omitted -> Defect: untracked Critical/High findings
+    # Historical ticket data, kept for audit history only (the control does not read it).
     tickets = [
-        ("TKT-2026-0003", "VULN-003", None, d(12), "sec_scanner_bot", d(-18), "OPEN", None, None, None, None, None),  # Defect: missing assignee
-        ("TKT-2026-0005", "VULN-005", "crm_data_owner", d(25), "sec_scanner_bot", d(5), "CLOSED", None, None, d(7), d(7), None),
-        ("TKT-2026-0006", "VULN-006", "db_admin_core", d(50), "sec_scanner_bot", d(20), "CLOSED", None, None, d(12), d(12), None),
-        ("TKT-2026-0008", "VULN-008", "crm_data_owner", d(40), "sec_scanner_bot", d(33), "CLOSED", None, None, None, d(38), None),  # Defect: no rescan_verified_at
-        ("TKT-2026-0009", "VULN-009", "db_admin_core", d(45), "sec_scanner_bot", d(-45), "OPEN", None, None, None, None, None),
-        ("TKT-2026-0010", "VULN-010", "payments_lead", d(35), "sec_scanner_bot", d(-25), "IN_PROGRESS", None, None, None, None, None),
-        ("TKT-2026-0011", "VULN-011", "sec_ops_team", d(55), "sec_scanner_bot", d(25), "OPEN", None, None, None, None, None),  # Defect: overdue 25d, no escalation
-        ("TKT-2026-0012", "VULN-012", "identity_team", d(2), "sec_scanner_bot", None, "OPEN", None, None, None, None, None),  # Defect: missing due date
+        ("TKT-2026-0003", "VULN-003", "payments_lead", age(25), "sec_scanner_bot", None, "OPEN", None, None, None, None, None),
+        ("TKT-2026-0005", "VULN-005", "crm_data_owner", age(50), "sec_scanner_bot", None, "CLOSED", None, None, age(30), age(30), None),
+        ("TKT-2026-0006", "VULN-006", "db_admin_core", age(40), "sec_scanner_bot", None, "CLOSED", None, None, age(35), age(35), None),
     ]
 
+    # Exceptions: all approved by an authorised approver with a compensating control, unexpired, lasting
+    # 60 / 65 / 72 days -> valid when the text allows 90 or 120 days, too long when it allows 30.
     exceptions = [
-        ("EXC-2026-0042", "VULN-007", "ciso_direct", d(20), "Vendor patch causes settlement regression; v2 hotfix scheduled", "WAF virtual patching + isolated auth subnet", d(-30), "APPROVED", "ciso_approval_board", d(19), None),  # Valid approved
-        ("EXC-2026-0002", "VULN-004", "sec_ops_team", d(40), "Temporary deferral for maintenance", "IP restricted access", d(5), "EXPIRED", "ciso_approval_board", d(38), None),  # Defect: Expired while finding still open
-        ("EXC-2026-0003", "VULN-002", "sec_ops_team", d(10), "Remediation requires failover test planned next sprint", "Network segmentation applied", d(-45), "APPROVED", "approver@bank.internal", f"{d(0)}T10:15:00+00:00", None),  # Approved (baseline after earlier approval test)
-        ("EXC-2026-0004", "VULN-003", "payments_lead", d(11), "Legacy library dependency", None, d(-60), "APPROVED", None, d(10), None),  # Defect: Approved without compensating control/approver
+        ("EXC-2026-0042", "VULN-007", "ciso_direct", age(20), "Vendor patch causes settlement regression; v2 hotfix scheduled", "WAF virtual patching + isolated auth subnet", age(-40), "APPROVED", "ciso_approval_board", age(19), None),
+        ("EXC-2026-0003", "VULN-002", "sec_ops_team", age(10), "Remediation requires failover test planned next sprint", "Network segmentation applied", age(-55), "APPROVED", "approver@bank.internal", f"{age(9)}T10:15:00+00:00", None),
+        ("EXC-2026-0004", "VULN-003", "payments_lead", age(22), "Legacy library dependency", "Network ACL restricting DB port to application tier", age(-50), "APPROVED", "ciso_approval_board", age(21), None),
     ]
 
+    # Escalations: VULN-001 / VULN-004 escalated to the responsible manager on the day they breach the
+    # standard SLA (KEV 7d / High 30d) and acknowledged the next day -> on time under the standard text,
+    # late under the strict text (KEV 1d / High 7d).
     # (escalation_id, vulnerability_id, asset_id, escalated_to, escalated_at, reason, status,
     #  reviewed_by, reviewed_at, run_id, source, created_by)
     escalations = [
-        # Migrated from historical ticket TKT-2026-0011: correct manager, but long after the SLA breach; not yet acknowledged.
-        ("ESC-MIG-TKT-2026-0011", "VULN-011", "AST-002", "ciso_direct", f"{d(0)}T07:08:23+00:00",
-         "Migrated from historical ticket TKT-2026-0011 (SLA overdue escalation)", "SUBMITTED", None, None, None, "MIGRATED_FROM_TICKET", "migration"),
-        # Defect: escalated to the asset owner instead of the responsible manager (ciso_direct).
-        ("ESC-2026-0004", "VULN-004", "AST-002", "sec_ops_team", f"{d(2)}T09:30:00+00:00",
-         "SLA overdue; exception EXC-2026-0002 expired", "SUBMITTED", None, None, None, "MANUAL", "sec_ops_team"),
+        ("ESC-2026-0001", "VULN-001", "AST-001", "eng_dir_payments", f"{age(12)}T09:00:00+00:00",
+         "KEV remediation SLA breached", "ACKNOWLEDGED", "eng_dir_payments", f"{age(11)}T10:00:00+00:00", None, "MANUAL", "sec_ops_team"),
+        ("ESC-2026-0004", "VULN-004", "AST-002", "ciso_direct", f"{age(14)}T09:30:00+00:00",
+         "High remediation SLA breached", "ACKNOWLEDGED", "ciso_direct", f"{age(13)}T11:00:00+00:00", None, "MANUAL", "sec_ops_team"),
     ]
 
     # (verification_id, vulnerability_id, asset_id, scan_id, verification_date, result, verified_by, evidence_reference)
-    # Built only from the evidence already recorded for VULN-005 / VULN-006. VULN-008 has none and gets none.
     verifications = [
-        ("VER-3100", "VULN-005", "AST-004", "SCAN-VERIFY-3100", d(7), "RESOLVED", "sec_scanner_bot", "SCAN-VERIFY-3100: Rescan confirmed patched in v15.4"),
-        ("VER-4015", "VULN-006", "AST-001", "SCAN-VERIFY-4015", d(12), "RESOLVED", "sec_scanner_bot", "SCAN-VERIFY-4015: Remediated via vendor hotfix"),
+        ("VER-3100", "VULN-005", "AST-004", "SCAN-VERIFY-3100", age(30), "RESOLVED", "sec_scanner_bot", "SCAN-VERIFY-3100: Rescan confirmed patched in v15.4"),
+        ("VER-4015", "VULN-006", "AST-001", "SCAN-VERIFY-4015", age(35), "RESOLVED", "sec_scanner_bot", "SCAN-VERIFY-4015: Remediated via vendor hotfix"),
     ]
 
     return {
@@ -449,8 +455,7 @@ def _populate_vuln_seed_data(conn: sqlite3.Connection, cur: sqlite3.Cursor, ref_
 
 
 def reseed_vulnerability_tables(ref_date: datetime.date | None = None) -> dict[str, Any]:  # ref_date: snapshot date
-    """Wipe and reseed vuln_* tables and refresh db_vulnerabilities columns."""
-    vuln_control_id = "CTL" + "-" + "VULN-001"
+    """Wipe and reseed db_vulnerabilities and the vuln_* tables (approval history is kept)."""
     init_vuln_tables()
     conn = get_core_connection()
     try:
@@ -465,7 +470,20 @@ def reseed_vulnerability_tables(ref_date: datetime.date | None = None) -> dict[s
         cur.execute("DELETE FROM vuln_scan_runs")
         cur.execute("DELETE FROM vuln_assets")
 
+        # Rebuild the vulnerabilities themselves from the same snapshot date, so every table is reset
+        # to one consistent baseline (previously only the vuln_* tables were reset).
+        from sim.database import generate_vulnerability_seed
 
+        ref_date = ref_date or seed_reference_date()
+        cur.execute("DELETE FROM db_vulnerabilities")
+        cur.executemany(
+            """INSERT INTO db_vulnerabilities
+            (vulnerability_id, database_name, cve_id, severity, discovered_at, status, patched_at, cvss_score,
+             description, asset_criticality, is_kev, epss_score, exception_status, exception_id, exception_reason,
+             exception_approved_by, exception_expires_at, compensating_control, remediation_verified, verification_evidence)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            generate_vulnerability_seed(ref_date),
+        )
 
         res = _populate_vuln_seed_data(conn, cur, ref_date)
         conn.commit()

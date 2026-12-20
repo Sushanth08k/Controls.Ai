@@ -78,6 +78,9 @@ export interface RunItemDTO {
   policy_filename?: string;
   operator_email?: string;
   executor_email?: string;
+  /** Vulnerability control runs: workflow stage and final PASS / FAIL / INCONCLUSIVE. */
+  stage?: string | null;
+  test_result?: 'PASS' | 'FAIL' | 'INCONCLUSIVE' | null;
   policy_used?: {
     policy_id: string;
     filename: string;

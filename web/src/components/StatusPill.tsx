@@ -35,6 +35,10 @@ export const StatusPill: React.FC<StatusPillProps> = ({ status }) => {
     label = 'Failed';
     styles = 'bg-rose-50 text-rose-700 border-rose-200';
     dotColor = 'bg-rose-500';
+  } else if (norm === 'inconclusive') {
+    label = 'Inconclusive';
+    styles = 'bg-amber-50 text-amber-700 border-amber-200';
+    dotColor = 'bg-amber-500';
   } else if (norm === 'ready' || norm === 'not tested' || norm === 'not_tested') {
     label = norm === 'ready' ? 'Ready' : 'Not Tested';
     styles = 'bg-slate-100 text-slate-700 border-slate-200';

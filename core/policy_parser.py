@@ -665,11 +665,11 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
         has_any_sla = bool(crit_matches or high_matches or med_matches or low_matches or kev_matches)
         if not has_any_sla:
             ret = VulnPolicyParseResult({
-                "error": "Policy contains no recognisable vulnerability SLA rules. Please provide a policy with defined remediation timeframes.",
-                "policy_name": "Unrecognised Policy",
+                "error": "Control text contains no recognisable vulnerability SLA rules. Please provide control text with defined remediation timeframes.",
+                "policy_name": "Unrecognised Control Text",
                 "scope": "None",
                 "scope_targets": [],
-                "description": "Policy contains no recognisable vulnerability SLA rules.",
+                "description": "Control text contains no recognisable vulnerability SLA rules.",
                 "rule_summary": "No recognisable SLA rules.",
                 "requirements": [],
                 "rules": [],
@@ -867,6 +867,28 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
             })
 
         # Escalation rule
+        # Scan cadence: "Daily-scanned assets must have a successful scan within N days" (same for weekly)
+        daily_scan_m = re.search(r"\bdaily[^\n\d]*?scan[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
+        weekly_scan_m = re.search(r"\bweekly[^\n\d]*?scan[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
+        daily_scan_days = int(daily_scan_m.group(1)) if daily_scan_m else None
+        weekly_scan_days = int(weekly_scan_m.group(1)) if weekly_scan_m else None
+        if daily_scan_days is not None or weekly_scan_days is not None:
+            scan_rule = {
+                "rule_id": "VULN-RULE-SCAN",
+                "rule_type": "SCAN_CADENCE",
+                "daily_scan_max_age_days": daily_scan_days,
+                "weekly_scan_max_age_days": weekly_scan_days,
+                "description": "Assets must have a successful scheduled scan within "
+                + " and ".join(
+                    f"{n} day(s) ({label})"
+                    for label, n in (("daily-scanned", daily_scan_days), ("weekly-scanned", weekly_scan_days))
+                    if n is not None
+                )
+                + ".",
+            }
+            structured_rules.append({k: v for k, v in scan_rule.items() if k != "description"})
+            rules_list.append(scan_rule)
+
         esc_days_m = re.search(r"escalat[^\n\d]*?(\d+)\s*(?:business\s*)?days?", text_clean, re.IGNORECASE)
         esc_days = int(esc_days_m.group(1)) if esc_days_m else 1
 
@@ -914,6 +936,7 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
                 or bool(re.search(r"\b(open|in_progress|patched|closed)\b.*?considered", line_lower))
                 or ("exception" in line_lower and "compensating" in line_lower)
                 or ("tier 1" in line_lower and ("daily" in line_lower or "weekly" in line_lower))
+                or (("daily" in line_lower or "weekly" in line_lower) and "scan" in line_lower)
                 or ("escalat" in line_lower and "manager" in line_lower)
                 or line_lower.startswith("vulnerability management standard")
                 or line_lower.startswith("scope:")
@@ -1009,6 +1032,8 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
             "exception_max_days": exc_days,
             "closure_requires_rescan": requires_rescan,
             "escalation_business_days": esc_days,
+            "daily_scan_max_age_days": daily_scan_days,
+            "weekly_scan_max_age_days": weekly_scan_days,
             "governed_severities": governed_severities,
             "has_kev_sla": bool(kev_found or kev_matches),
             "extracted_scope_targets": extracted_targets if extracted_targets else None,
@@ -1035,7 +1060,10 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
         }
 
         ret = VulnPolicyParseResult({
-            "policy_name": "Vulnerability Management Standard v1.0" if "standard" in text_clean.lower() else (sentences[0] if sentences else "Vulnerability Management Standard"),
+            "policy_name": (
+                next((re.sub(r"\bV(\d)", r"v\1", ln.strip().title()) for ln in text_clean.splitlines() if "standard" in ln.lower() and ln.strip()), None)
+                or ("Vulnerability Management Standard v1.0" if "standard" in text_clean.lower() else (sentences[0] if sentences else "Vulnerability Management Standard"))
+            ),
             "scope": ", ".join(final_scope_refs) if extracted_targets else "Core Banking & Subsidiary Database Systems",
             "scope_targets": final_scope_refs,
             "extracted_scope_targets": extracted_targets if extracted_targets else None,

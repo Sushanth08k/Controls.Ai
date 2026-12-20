@@ -117,34 +117,26 @@ def generate_vulnerability_seed(ref_date: datetime.date | None = None) -> list[t
         from sim.vuln_schema import seed_reference_date
         ref_date = seed_reference_date()
 
-    def d(days_ago: int) -> str:
-        return (ref_date - datetime.timedelta(days=days_ago)).isoformat()
+    def age(days: int) -> str:
+        """Date that is `days` days before the evaluation date (= ref_date + 1)."""
+        return (ref_date + datetime.timedelta(days=1) - datetime.timedelta(days=days)).isoformat()
 
+    t1, t2 = "Tier 1 (Core Banking / Payments)", "Tier 2 (Operational DB)"
+    # Ages are chosen so the control text alone decides the result (see docs in sim/vuln_schema.py):
+    #   lenient text  -> nothing overdue;  standard text -> VULN-001 / VULN-004 overdue;  strict text -> most overdue.
     return [
-        # 1. Critical within SLA (7d): age 3d, OPEN -> PASS
-        ("VULN-001", "core_banking_sim", "CVE-2026-1101", "CRITICAL", d(3), "OPEN", None, 9.8, "Remote code execution in SQL parser", "Tier 1 (Core Banking / Payments)", 1, 0.45, "NONE", None, None, None, None, None, 1, None),
-        # 2. Critical beyond SLA (7d): age 14d, OPEN -> FAIL
-        ("VULN-002", "vuln_target", "CVE-2026-1234", "CRITICAL", d(14), "OPEN", None, 9.9, "Authentication bypass in transaction protocol", "Tier 1 (Core Banking / Payments)", 1, 0.65, "NONE", None, None, None, None, None, 1, None),
-        # 3. High within SLA (30d): age 12d, OPEN -> PASS
-        ("VULN-003", "payments-db", "CVE-2026-2150", "HIGH", d(12), "OPEN", None, 8.4, "Privilege escalation via session token manipulation", "Tier 1 (Core Banking / Payments)", 0, 0.15, "NONE", None, None, None, None, None, 1, None),
-        # 4. High beyond SLA (30d): age 42d, OPEN -> FAIL
-        ("VULN-004", "vuln_target", "CVE-2026-2280", "HIGH", d(42), "OPEN", None, 7.8, "Arbitrary file disclosure in audit logger", "Tier 1 (Core Banking / Payments)", 0, 0.08, "NONE", None, None, None, None, None, 1, None),
-        # 5. Patched within SLA: age 25d, patched 18d after discovery (d(7)), 18d <= 30d -> PASS
-        ("VULN-005", "customer-data-store", "CVE-2026-3100", "HIGH", d(25), "PATCHED", d(7), 8.1, "Buffer overflow in connection pooler", "Tier 2 (Operational DB)", 0, 0.05, "NONE", None, None, None, None, None, 1, "SCAN-VERIFY-3100: Rescan confirmed patched in v15.4"),
-        # 6. Patched after SLA: age 50d, patched 38d after discovery (d(12)), 38d > 30d -> FAIL
-        ("VULN-006", "core_banking_sim", "CVE-2026-4015", "HIGH", d(50), "PATCHED", d(12), 7.5, "SQL injection in reporting extension", "Tier 1 (Core Banking / Payments)", 1, 0.28, "NONE", None, None, None, None, None, 1, "SCAN-VERIFY-4015: Remediated via vendor hotfix"),
-        # 7. Critical KEV overdue, covered by valid approved exception EXC-2026-0042 (in vuln_exceptions)
-        ("VULN-007", "auth-db", "CVE-2026-4420", "CRITICAL", d(20), "OPEN", None, 9.2, "Weak cryptographic salt derivation in credential store", "Tier 1 (Core Banking / Payments)", 1, 0.72, "NONE", None, None, None, None, None, 0, None),
-        # 8. Closed vulnerability but unverified remediation evidence -> FAIL
-        ("VULN-008", "customer-data-store", "CVE-2026-1980", "CRITICAL", d(40), "CLOSED", d(38), 9.6, "Memory corruption in replication stream", "Tier 2 (Operational DB)", 0, 0.12, "NONE", None, None, None, None, None, 0, None),
-        # 9. Low within SLA (90d): age 45d, OPEN -> PASS
-        ("VULN-009", "core_banking_sim", "CVE-2026-5120", "LOW", d(45), "OPEN", None, 3.1, "Timing attack on status ping endpoint", "Tier 1 (Core Banking / Payments)", 0, 0.01, "NONE", None, None, None, None, None, 1, None),
-        # 10. Medium within SLA (60d): age 35d, IN_PROGRESS -> PASS
-        ("VULN-010", "payments-db", "CVE-2026-4882", "MEDIUM", d(35), "IN_PROGRESS", None, 5.8, "Cross-tenant metadata leak in metrics worker", "Tier 1 (Core Banking / Payments)", 0, 0.04, "NONE", None, None, None, None, None, 1, None),
-        # 11. High beyond SLA (30d): age 55d, IN_PROGRESS -> FAIL
-        ("VULN-011", "vuln_target", "CVE-2026-2591", "HIGH", d(55), "IN_PROGRESS", None, 7.5, "Race condition during multi-region failover", "Tier 1 (Core Banking / Payments)", 0, 0.18, "NONE", None, None, None, None, None, 1, None),
-        # 12. Critical within SLA (7d): age 2d, OPEN -> PASS
-        ("VULN-012", "auth-db", "CVE-2026-1055", "CRITICAL", d(2), "OPEN", None, 9.1, "Deserialization flaw in token cache", "Tier 1 (Core Banking / Payments)", 1, 0.50, "NONE", None, None, None, None, None, 1, None),
+        ("VULN-001", "core_banking_sim", "CVE-2026-1101", "CRITICAL", age(20), "OPEN", None, 9.8, "Remote code execution in SQL parser", t1, 1, 0.45, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-002", "vuln_target", "CVE-2026-1234", "CRITICAL", age(10), "OPEN", None, 9.9, "Authentication bypass in transaction protocol", t1, 0, 0.65, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-003", "payments-db", "CVE-2026-2150", "HIGH", age(25), "OPEN", None, 8.4, "Privilege escalation via session token manipulation", t1, 0, 0.15, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-004", "vuln_target", "CVE-2026-2280", "HIGH", age(45), "OPEN", None, 7.8, "Arbitrary file disclosure in audit logger", t1, 0, 0.08, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-005", "customer-data-store", "CVE-2026-3100", "HIGH", age(50), "PATCHED", age(30), 8.1, "Buffer overflow in connection pooler", t2, 0, 0.05, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-006", "core_banking_sim", "CVE-2026-4015", "CRITICAL", age(40), "PATCHED", age(35), 9.0, "SQL injection in reporting extension", t1, 0, 0.28, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-007", "auth-db", "CVE-2026-4420", "CRITICAL", age(25), "OPEN", None, 9.2, "Weak cryptographic salt derivation in credential store", t1, 1, 0.72, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-008", "customer-data-store", "CVE-2026-1980", "CRITICAL", age(30), "CLOSED", age(26), 9.6, "Memory corruption in replication stream", t2, 0, 0.12, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-009", "core_banking_sim", "CVE-2026-5120", "LOW", age(60), "OPEN", None, 3.1, "Timing attack on status ping endpoint", t1, 0, 0.01, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-010", "payments-db", "CVE-2026-4882", "MEDIUM", age(40), "IN_PROGRESS", None, 5.8, "Cross-tenant metadata leak in metrics worker", t1, 0, 0.04, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-011", "vuln_target", "CVE-2026-2591", "HIGH", age(20), "IN_PROGRESS", None, 7.5, "Race condition during multi-region failover", t1, 0, 0.18, "NONE", None, None, None, None, None, 0, None),
+        ("VULN-012", "auth-db", "CVE-2026-1055", "CRITICAL", age(2), "OPEN", None, 9.1, "Deserialization flaw in token cache", t1, 1, 0.50, "NONE", None, None, None, None, None, 0, None),
     ]
 
 
