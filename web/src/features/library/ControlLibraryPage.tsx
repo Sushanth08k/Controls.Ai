@@ -29,6 +29,7 @@ import {
   Shield,
   Lock,
   Target,
+  FlaskConical,
 } from 'lucide-react';
 import { isAuditor } from '../../utils/rbac';
 
@@ -65,6 +66,8 @@ export const ControlLibraryPage: React.FC<ControlLibraryPageProps> = ({
   // Execution modal state
   const [modalControl, setModalControl] = useState<ControlDefinitionDTO | null>(null);
   const [activePolicy, setActivePolicy] = useState<UploadedPolicyDTO | null>(null);
+  // 'execute' = Run (performs archival actions); 'evaluate' = Test (read-only placement check)
+  const [modalMode, setModalMode] = useState<'execute' | 'evaluate'>('execute');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -245,9 +248,25 @@ export const ControlLibraryPage: React.FC<ControlLibraryPageProps> = ({
                         <span>Read-Only</span>
                       </span>
                     ) : (
+                      <>
+                      {c.archetype === 'D' && (
+                        <button
+                          onClick={() => {
+                            setActivePolicy(null);
+                            setModalMode('evaluate');
+                            setModalControl(c);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-white hover:bg-emerald-50 text-[#143d2c] border border-[#143d2c]/40 hover:border-[#143d2c] shadow-xs transition-all cursor-pointer"
+                          title={`Test ${c.control_id}: verify records are correctly placed per policy rules (read-only)`}
+                        >
+                          <FlaskConical className="w-3.5 h-3.5" />
+                          <span>Test</span>
+                        </button>
+                      )}
                       <button
                         onClick={() => {
                           setActivePolicy(null);
+                          setModalMode('execute');
                           setModalControl(c);
                         }}
                         className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-[#143d2c] hover:bg-[#1a4d38] text-white shadow-xs hover:shadow transition-all cursor-pointer"
@@ -256,6 +275,7 @@ export const ControlLibraryPage: React.FC<ControlLibraryPageProps> = ({
                         <Play className="w-3.5 h-3.5 fill-current text-emerald-400" />
                         <span>Run</span>
                       </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -285,6 +305,7 @@ export const ControlLibraryPage: React.FC<ControlLibraryPageProps> = ({
             <ArchivalExecutionModal
               control={modalControl}
               currentUser={currentUser}
+              mode={modalMode}
               initialPolicyText={activePolicy?.policy_text}
               initialFileName={activePolicy?.filename}
               initialPolicyId={activePolicy?.policy_id}

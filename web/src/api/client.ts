@@ -202,7 +202,8 @@ export async function interpretPolicy(
   documentText?: string,
   filename?: string,
   policyId?: string,
-  operatorEmail?: string
+  operatorEmail?: string,
+  runType: 'execution' | 'evaluation' = 'execution'
 ): Promise<any> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (operatorEmail) {
@@ -217,9 +218,44 @@ export async function interpretPolicy(
       filename: filename || null,
       policy_id: policyId || null,
       operator_email: operatorEmail || null,
+      run_type: runType,
     }),
   });
   if (!res.ok) throw new Error(`Failed to interpret policy: ${res.statusText}`);
+  return res.json();
+}
+
+/** Read-only control test: checks source/archive placement against the extracted rules. */
+export async function evaluateArchivalControl(
+  controlId: string,
+  runId: string,
+  rules: any[],
+  exceptions: any[],
+  operatorEmail?: string
+): Promise<any> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (operatorEmail) headers['X-User-Email'] = operatorEmail;
+  const res = await fetch(`${API_BASE}/interactive/evaluate`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      control_id: controlId,
+      run_id: runId,
+      rules,
+      exceptions,
+      operator_email: operatorEmail || null,
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail || `Control evaluation failed: ${res.statusText}`);
+  }
+  return res.json();
+}
+
+export async function fetchEvaluationResult(runId: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/interactive/evaluation/${encodeURIComponent(runId)}`);
+  if (!res.ok) throw new Error(`Failed to load evaluation result: ${res.statusText}`);
   return res.json();
 }
 
