@@ -132,7 +132,6 @@ export interface VulnScopeAsset {
 export interface VulnScopeCounts {
   assets_total: number;
   assets_in_scope: number;
-  tickets_existing: number;
   exceptions_total: number;
   exceptions_by_status: Record<string, number>;
 }
@@ -168,120 +167,147 @@ export interface VulnScopeSummary {
   findings_reconciliation: VulnFindingsReconciliation;
 }
 
-export interface VulnTicketCandidate {
-  finding_id: string;
-  database_name: string;
-  cve_id?: string;
-  severity: string;
-  is_kev: number | boolean;
-  discovered_at: string;
-  asset_id?: string;
-  tier?: string;
-  computed_assignee: string;
-  computed_due_date: string;
+export type VulnOutcome = 'PASS' | 'FAIL' | 'INCONCLUSIVE';
+
+export interface VulnCheckColumn {
+  key: string;
+  label: string;
 }
 
-export interface VulnDefectiveTicket {
-  ticket_id: string;
-  finding_id: string;
-  database_name: string;
-  cve_id?: string;
-  severity: string;
-  assignee?: string | null;
-  due_date?: string | null;
-  ticket_status?: string;
-  ticket_issue: string;
-  note: string;
-}
-
-export interface VulnQueryOutput {
-  query_id: string;
+/** One of the four CTL-VULN-001 checks, exactly as evaluated by the backend engine. */
+export interface VulnCheck {
+  id: 'Q1' | 'Q2' | 'Q3' | 'Q4';
+  requirement_id: string;
+  key: string;
   title: string;
-  description: string;
+  short_title: string;
+  requirement: string;
   sql: string;
-  row_count: number;
-  total_row_count: number;
-  rows: any[];
-  candidate_tickets?: VulnTicketCandidate[];
-  candidate_rows?: any[];
-  candidate_count?: number;
-  defective_tickets?: VulnDefectiveTicket[];
-  defective_rows?: any[];
-  defective_count?: number;
-  critical_overdue_count?: number;
-  pending_count?: number;
-  expired_count?: number;
+  params: Record<string, any>;
+  executed_at: string;
+  id_column: string;
+  result_column: string;
+  /** Header of the highlighted result column in the Review table. */
+  result_label: string;
+  population: string;
+  columns: VulnCheckColumn[];
+  status: VulnOutcome;
+  error: string | null;
+  explanation: string;
+  records_evaluated: number;
+  passing_count: number;
+  failing_count: number;
+  inconclusive_count: number;
+  rows: Array<Record<string, any> & { row_outcome: VulnOutcome; result_code: string; reason: string; result_display: string }>;
 }
 
-export interface VulnReviewSummary {
-  sla_breach_count: number;
-  critical_overdue_count: number;
-  ticket_candidate_count: number;
-  defective_tickets_count: number;
-  exception_defects_count: number;
-  pending_exceptions_count: number;
-  expired_exceptions_count: number;
+export interface VulnOverallSummary {
+  overall_result: VulnOutcome;
+  total_requirements: number;
+  passed: number;
+  failed: number;
+  inconclusive: number;
+  rationale: string;
+  evidence_limitations: string[];
+}
+
+export interface VulnProposedAction {
+  action_id: string;
+  action_type: string;
+  vulnerability_id: string;
+  asset_id?: string;
+  database_name?: string;
+  cve_id?: string;
+  severity?: string;
+  is_kev?: number;
+  remediation_deadline?: string;
+  days_overdue?: number;
+  owner?: string;
+  escalate_to?: string;
+  escalation_due_date?: string;
+  current_escalation_id?: string | null;
+  current_escalated_to?: string | null;
+  trigger: string;
+  reason: string;
+}
+
+export interface VulnExceptionIssue {
+  item_id: string;
+  exception_id: string;
+  finding_id?: string;
+  severity?: string;
+  exception_status?: string;
+  approved_by?: string | null;
+  compensating_control?: string | null;
+  expires_at?: string | null;
+  justification?: string | null;
+  requested_by?: string | null;
+  result_code: string;
+  row_outcome: VulnOutcome;
+  reason: string;
 }
 
 export interface VulnReviewSnapshot {
-  as_of?: string;
-  as_of_date?: string;
+  control_id: string;
+  as_of: string;
+  evaluated_at: string;
   review_executed: boolean;
-  executed_at?: string;
-  q1_sla_breach: VulnQueryOutput;
-  q2_ticket_coverage: VulnQueryOutput;
-  q3_exception_governance?: VulnQueryOutput;
-  q4_exception_governance?: VulnQueryOutput;
-  summary: VulnReviewSummary;
-  reconciliation?: any;
+  policy: { policy_version: string; sla_days: Record<string, number>; effective_from?: string; source?: string; kev_precedence?: boolean };
+  parameters: Array<{ name: string; value: any; source: string }>;
+  checks: VulnCheck[];
+  summary: VulnOverallSummary;
+  proposed_actions: VulnProposedAction[];
+  exception_issues: VulnExceptionIssue[];
 }
 
-export interface VulnVerificationResult {
-  run_id?: string;
-  stage?: string;
-  verified?: boolean;
-  passed?: boolean;
-  tickets_verified_count?: number;
-  required_count?: number;
-  created_count?: number;
-  mismatch_count?: number;
-  mismatches?: string[];
-  verification_banner?: string;
-  source_root?: string;
-  target_root?: string;
-  roots_match?: boolean;
-  reconciliation?: {
-    required_count: number;
-    created_count: number;
-    mismatch_count: number;
-    mismatches: string[];
-    findings_with_tickets?: number;
-    open_critical_high_count?: number;
-  };
+export interface VulnReviewDecision {
+  decision_id: string;
+  run_id: string;
+  gate_id?: string;
+  action_id: string;
+  action_type: string;
+  target_id?: string;
+  decision: 'APPROVED' | 'REJECTED' | 'NOTED' | 'REVIEWED';
+  comment?: string;
+  reviewer: string;
+  decided_at: string;
+  resulting_record_id?: string | null;
 }
 
-export interface AttributeResult {
-  attribute_name: string;
-  status: 'Pass' | 'Fail' | 'Not Testable';
-  defect_type?: 'Design' | 'Operating' | 'None';
-  counts: {
-    before?: number;
-    after?: number;
-  };
-  details: string;
-  fixed?: boolean;
-  covered_by_exception?: number;
-  escalated_still_open?: number;
-  breakdown?: string;
-  resolution_label?: string;
-  fixed_label?: string;
-}
-
-export interface ControlAssessment {
-  overall_grade: 'Effective' | 'Effective with follow-ups' | 'Needs Improvement' | 'Ineffective';
-  rationale: string;
-  attributes: Record<string, AttributeResult>;
-  remaining_followups?: any[];
+export interface VulnControlResult extends VulnOverallSummary {
+  control_id: string;
+  run_id: string;
+  as_of: string;
+  evaluated_at: string;
+  policy: VulnReviewSnapshot['policy'];
+  requirements: Array<{
+    id: string;
+    requirement_id: string;
+    title: string;
+    short_title: string;
+    records_evaluated: number;
+    passing: number;
+    failures: number;
+    inconclusive: number;
+    result: VulnOutcome;
+    explanation: string;
+    error?: string | null;
+  }>;
+  detailed_findings: Array<{
+    check_id: string;
+    requirement: string;
+    record_id: string;
+    asset_id?: string;
+    outcome: VulnOutcome;
+    result_code: string;
+    reason: string;
+    evidence: Record<string, any>;
+  }>;
+  decisions: VulnReviewDecision[];
+  reviewer?: string | null;
+  reviewed_at?: string | null;
+  review_comment?: string | null;
+  run_digest: string;
 }
 
 

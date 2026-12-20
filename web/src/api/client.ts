@@ -474,37 +474,6 @@ export async function rerunVulnerabilityReview(runId: string, asOf?: string): Pr
   return res.json();
 }
 
-export async function ticketVulnerabilityRun(runId: string, userEmail?: string): Promise<any> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (userEmail && userEmail.includes('@')) {
-    headers['X-User-Email'] = userEmail;
-    headers['X-User-Id'] = userEmail;
-  }
-  const res = await fetch(`${API_BASE}/vulnerability/run/ticket`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ run_id: runId, operator_id: userEmail, operator_email: userEmail }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Failed to ticket vulnerabilities: ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function verifyVulnerabilityRun(runId: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/vulnerability/run/verify`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ run_id: runId }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Failed to verify vulnerability run: ${res.status}`);
-  }
-  return res.json();
-}
-
 export async function requestVulnerabilityApproval(runId: string, requestedBy: string = 'operator@bank.internal'): Promise<any> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (requestedBy && requestedBy.includes('@')) {
@@ -528,38 +497,35 @@ export async function requestVulnerabilityApproval(runId: string, requestedBy: s
   return res.json();
 }
 
-export async function approveVulnerabilityRun(runId: string, approverId: string = 'approver@bank.internal', notes: string = ''): Promise<any> {
+export async function approveVulnerabilityRun(
+  runId: string,
+  reviewer: string,
+  payload: {
+    comment: string;
+    decisions: Array<{ action_id: string; decision: 'APPROVED' | 'REJECTED'; comment?: string }>;
+    exception_notes?: Record<string, string>;
+  },
+): Promise<any> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (approverId && approverId.includes('@')) {
-    headers['X-User-Email'] = approverId;
-    headers['X-User-Id'] = approverId;
+  if (reviewer && reviewer.includes('@')) {
+    headers['X-User-Email'] = reviewer;
+    headers['X-User-Id'] = reviewer;
   }
   const res = await fetch(`${API_BASE}/vulnerability/run/approve`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
       run_id: runId,
-      approver_id: approverId,
-      approver_email: approverId,
-      notes,
+      approver_id: reviewer,
+      approver_email: reviewer,
+      comment: payload.comment,
+      decisions: payload.decisions,
+      exception_notes: payload.exception_notes || {},
     }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Failed to approve vulnerability gate: ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function applyVulnerabilityRun(runId: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/vulnerability/run/apply`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ run_id: runId }),
-  });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(err.detail || `Failed to apply vulnerability outcomes: ${res.status}`);
+    throw new Error(err.detail || `Failed to record review decisions: ${res.status}`);
   }
   return res.json();
 }

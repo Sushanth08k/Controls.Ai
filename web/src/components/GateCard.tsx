@@ -45,7 +45,7 @@ export const GateCard: React.FC<GateCardProps> = ({
 
   const defaultResumeLabel =
     gate.gate_type === 'vuln_approval' || gate.control_id.toLowerCase().includes('vuln')
-      ? 'Resume Run (Apply Outcomes)'
+      ? 'Resume Run (Final Result)'
       : 'Resume Run (Step 5)';
   const activeResumeLabel = resumeLabel || defaultResumeLabel;
 
@@ -83,6 +83,9 @@ export const GateCard: React.FC<GateCardProps> = ({
     exceptionsList.length || payloadSummary.exceptions_count || 0;
   const escalationsCount =
     escalationsList.length || payloadSummary.escalations_count || 0;
+  // CTL-VULN-001: per-check summary and preliminary result carried in the gate payload.
+  const vulnChecks: any[] = payload.checks || [];
+  const vulnOverall: string | undefined = payload.overall_result || payloadSummary.overall_result;
 
   // Dynamic scope and record metrics (no hardcoded numbers)
   const evaluatedCount =
@@ -152,24 +155,28 @@ export const GateCard: React.FC<GateCardProps> = ({
       ? [
           {
             step_id: 'step-vuln-1',
-            step_name: 'Policy SLA Discovery & Standard Ingestion',
+            step_name: 'Policy Analysis & SLA Policy Version',
             status: 'COMPLETED',
             records_processed: 0,
-            metadata: { note: 'SLA thresholds established: Critical <= 7d, High <= 30d' },
+            metadata: { note: 'SLA days resolved to a versioned vuln_sla_policy entry (KEV takes precedence)' },
           },
           {
             step_id: 'step-vuln-2',
-            step_name: 'Multi-Target Scan & Jira Inventory Reconciliation',
+            step_name: 'Read-Only Control Checks',
             status: 'COMPLETED',
-            records_processed: 12,
-            metadata: { note: 'Scanned production databases and reconciled live ticketing status' },
+            records_processed: vulnChecks.reduce((n, c) => n + (c.records_evaluated || 0), 0),
+            metadata: {
+              note: vulnChecks.length
+                ? vulnChecks.map((c) => `${c.title}: ${c.status}`).join(' · ')
+                : 'Scanning, SLA, escalation and exception governance evaluated',
+            },
           },
           {
             step_id: 'step-vuln-3',
-            step_name: 'Defect Isolation & Candidate Formulation',
+            step_name: 'Proposed Actions Prepared',
             status: 'COMPLETED',
-            records_processed: 4,
-            metadata: { note: `Formulated ${exceptionsCount} exception candidate and ${escalationsCount} managerial escalation candidate(s)` },
+            records_processed: escalationsCount,
+            metadata: { note: `${escalationsCount} proposed escalation(s); ${exceptionsCount} exception issue(s) for review` },
           },
         ]
       : [
@@ -239,7 +246,7 @@ export const GateCard: React.FC<GateCardProps> = ({
               {isArchivalControl
                 ? 'Approval Request: Authorize Step 5 Source Purge'
                 : isVulnControl
-                ? 'Approval Request: Sign off on SLA Exceptions & Managerial Escalations'
+                ? 'Approval Request: Review Findings & Decide Proposed Escalations'
                 : 'Approval Request: Authorize Control Progression'}
             </div>
             <p className="text-slate-600 leading-relaxed">
@@ -260,20 +267,15 @@ export const GateCard: React.FC<GateCardProps> = ({
                 </>
               ) : isVulnControl ? (
                 <>
-                  The executor audited vulnerability remediation compliance against policy SLAs.
-                  Approver sign-off is required to grant{' '}
-                  <span className="font-semibold text-slate-800">
-                    {exceptionsCount} policy exception(s)
-                  </span>{' '}
-                  and trigger immediate managerial escalation to{' '}
-                  <code className="px-1 py-0.5 rounded bg-slate-200 text-slate-800 font-mono text-[11px]">
-                    ciso_direct
-                  </code>{' '}
-                  for{' '}
-                  <span className="font-semibold text-slate-800">
-                    {escalationsCount} overdue ticket(s)
-                  </span>
-                  .
+                  The CTL-VULN-001 checks were evaluated read-only
+                  {vulnOverall ? (
+                    <>
+                      {' '}(preliminary result: <span className="font-semibold text-slate-800">{vulnOverall}</span>)
+                    </>
+                  ) : null}
+                  . Approving records an <span className="font-semibold text-slate-800">approval for all {escalationsCount} proposed escalation(s)</span>{' '}
+                  to each asset&apos;s responsible manager; rejecting records a rejection with your reason. Neither changes a check result,
+                  approves an exception or alters a vulnerability. For per-item decisions, open the run in the execution console.
                 </>
               ) : (
                 'Review the executor-completed pipeline steps and sign off to proceed.'
@@ -317,7 +319,7 @@ export const GateCard: React.FC<GateCardProps> = ({
               }`}
             >
               {isVulnControl
-                ? `Pending Items (${exceptionsCount + escalationsCount})`
+                ? `Review Items (${exceptionsCount + escalationsCount})`
                 : 'Archival Scope & Verification'}
             </button>
             <button
@@ -378,16 +380,16 @@ export const GateCard: React.FC<GateCardProps> = ({
                       <div className="flex items-center justify-between mb-1.5">
                         <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                          Requested Exceptions ({exceptionsCount})
+                          Exception Issues for Review ({exceptionsCount})
                         </span>
                         <span className="text-[11px] text-slate-500">
-                          Requires approver authorization to extend SLA
+                          Informational: not approved by this gate
                         </span>
                       </div>
 
                       {exceptionsList.length === 0 ? (
                         <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">
-                          No exceptions in this payload.
+                          No exception governance issues.
                         </div>
                       ) : (
                         <div className="space-y-2">
@@ -422,7 +424,11 @@ export const GateCard: React.FC<GateCardProps> = ({
                               </div>
 
                               <div className="text-slate-700">
-                                <span className="font-medium text-slate-900">Justification: </span>
+                                <span className="font-medium text-slate-900">Issue: </span>
+                                {exc.reason || exc.result_code || 'See review'}
+                              </div>
+                              <div className="text-slate-600 text-[11px]">
+                                <span className="font-medium text-slate-800">Justification: </span>
                                 {exc.justification || 'No justification provided.'}
                               </div>
 
@@ -436,8 +442,8 @@ export const GateCard: React.FC<GateCardProps> = ({
                               )}
 
                               <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1 border-t border-slate-200">
-                                <span>Requested by: <span className="font-mono text-slate-700">{exc.requested_by || 'sec_ops'}</span></span>
-                                <span>Expires: <span className="font-mono text-slate-700">{exc.expires_at || 'Next Review'}</span></span>
+                                <span>Approved by: <span className="font-mono text-slate-700">{exc.approved_by || 'none recorded'}</span></span>
+                                <span>Expires: <span className="font-mono text-slate-700">{exc.expires_at || 'none'}</span></span>
                               </div>
                             </div>
                           ))}
@@ -450,31 +456,31 @@ export const GateCard: React.FC<GateCardProps> = ({
                       <div className="flex items-center justify-between mb-1.5">
                         <span className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
                           <Clock className="w-3.5 h-3.5 text-rose-600" />
-                          Overdue Escalations ({escalationsCount})
+                          Proposed Escalations ({escalationsCount})
                         </span>
                         <span className="text-[11px] text-slate-500">
-                          Tickets past remediation SLA routing to Manager
+                          Overdue vulnerabilities to the responsible manager
                         </span>
                       </div>
 
                       {escalationsList.length === 0 ? (
                         <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-500">
-                          No escalations in this payload.
+                          No escalations proposed.
                         </div>
                       ) : (
                         <div className="space-y-2">
                           {escalationsList.map((esc, idx) => (
                             <div
-                              key={esc.ticket_id || idx}
+                              key={esc.action_id || idx}
                               className="p-3 rounded-lg border border-slate-200 bg-slate-50/60 text-xs space-y-1.5"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2">
                                   <span className="font-mono font-bold text-slate-900 bg-white px-1.5 py-0.5 rounded border border-slate-200">
-                                    {esc.ticket_id}
+                                    {esc.vulnerability_id || esc.finding_id}
                                   </span>
                                   <span className="font-semibold text-slate-700">
-                                    {esc.finding_id}
+                                    {esc.trigger}
                                   </span>
                                   {esc.cve_id && (
                                     <span className="text-slate-500 font-mono text-[11px]">
@@ -495,27 +501,27 @@ export const GateCard: React.FC<GateCardProps> = ({
 
                               <div className="grid grid-cols-2 gap-2 text-[11px] pt-1">
                                 <div>
-                                  <span className="text-slate-500">Current Owner: </span>
+                                  <span className="text-slate-500">Asset Owner: </span>
                                   <span className="font-mono text-slate-800 font-medium">
-                                    {esc.owner || 'sec_ops_team'}
+                                    {esc.owner || '-'}
                                   </span>
                                 </div>
                                 <div>
                                   <span className="text-slate-500">Escalate To: </span>
                                   <span className="font-mono text-slate-900 font-bold">
-                                    {esc.owner_manager || 'ciso_direct'}
+                                    {esc.escalate_to || esc.owner_manager || '-'}
                                   </span>
                                 </div>
                                 <div>
                                   <span className="text-slate-500">Database: </span>
                                   <span className="font-mono text-slate-700">
-                                    {esc.database_name || 'vuln_target'}
+                                    {esc.asset_id} ({esc.database_name || '-'})
                                   </span>
                                 </div>
                                 <div>
-                                  <span className="text-slate-500">SLA Due Date: </span>
+                                  <span className="text-slate-500">SLA Deadline: </span>
                                   <span className="font-mono text-rose-700 font-semibold">
-                                    {esc.due_date || 'Overdue'}
+                                    {esc.remediation_deadline || '-'} ({esc.days_overdue ?? '?'}d overdue)
                                   </span>
                                 </div>
                               </div>
@@ -649,7 +655,7 @@ export const GateCard: React.FC<GateCardProps> = ({
                           {isArchivalControl
                             ? 'Step 5: Authorized Source Purge'
                             : isVulnControl
-                            ? 'Step 4: Apply Approved Exceptions & Escalations'
+                            ? 'Step 4: Record Escalation Decisions & Reviewer Sign-off'
                             : 'Final Step: Post-Approval Execution'}
                         </div>
                         <div className="text-amber-800 text-[11px] mt-0.5">

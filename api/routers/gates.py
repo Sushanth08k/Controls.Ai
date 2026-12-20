@@ -160,20 +160,6 @@ def list_gates(user: UserSession = Depends(get_current_user)) -> list[GateItem]:
             p_summary["escalations"] = p_data.get("escalations", [])
             p_summary["exceptions_count"] = len(p_data.get("exceptions", []))
             p_summary["escalations_count"] = len(p_data.get("escalations", []))
-        elif "vuln" in a["control_id"].lower() or a.get("gate_type") == "vuln_approval":
-            from core.vulnerability_pipeline import discover_pending_exceptions, discover_escalation_candidates
-            try:
-                p_exc = discover_pending_exceptions()
-                p_esc = discover_escalation_candidates()
-                p_data = {"exceptions": p_exc, "escalations": p_esc}
-                p_summary = {
-                    "exceptions": p_exc,
-                    "escalations": p_esc,
-                    "exceptions_count": len(p_exc),
-                    "escalations_count": len(p_esc),
-                }
-            except Exception:
-                pass
 
         run_summary_dict = None
         if run_rec:
@@ -306,18 +292,20 @@ async def decide_gate(
     if gate_id in _GATE_STORE:
         _GATE_STORE[gate_id] = updated
 
-    save_audit_approval(
-        gate_id=gate.gate_id,
-        run_id=gate.run_id,
-        control_id=gate.control_id,
-        status=body.decision,
-        approved_by=effective_approver,
-        approved_at=now_iso,
-        comment=body.comment,
-        gate_name=gate.gate_name,
-        maker_id=gate.maker_id,
-        approver_role=gate.approver_role,
-    )
+    # Vulnerability gates are persisted by record_vuln_review_decisions (below), atomically with the decisions.
+    if not is_vuln:
+        save_audit_approval(
+            gate_id=gate.gate_id,
+            run_id=gate.run_id,
+            control_id=gate.control_id,
+            status=body.decision,
+            approved_by=effective_approver,
+            approved_at=now_iso,
+            comment=body.comment,
+            gate_name=gate.gate_name,
+            maker_id=gate.maker_id,
+            approver_role=gate.approver_role,
+        )
 
     # Emit realtime event
     await sse_broker.publish(
@@ -328,88 +316,33 @@ async def decide_gate(
     # Resume/block the associated run after human approval.
     if gate.run_id:
         if is_vuln:
-            from sim.audit_store import get_audit_run, save_audit_step, upsert_audit_run
+            from sim.audit_store import get_audit_run
             from api.routers.runs import _RUNS_STORE
 
             db_run = get_audit_run(gate.run_id)
             meta: dict[str, Any] = db_run.get("metadata") or {} if db_run else {}
 
-            if body.decision == "approved":
-                from core.vulnerability_pipeline import apply_outcomes, get_as_of_date
-                from sim.audit_store import get_connection
-                conn = get_connection()
-                try:
-                    as_of = get_as_of_date(meta.get("as_of_date") or meta.get("as_of"))
-                    apply_res = apply_outcomes(conn, gate.run_id, user.user_id, as_of)
-                finally:
-                    conn.close()
+            # Queue decision = the same decision for every proposed escalation in the gate payload.
+            # Exceptions are never approved here and vulnerability statuses are never changed.
+            from api.routers.vulnerability import record_vuln_review_decisions
 
-                meta["stage"] = "APPLIED"
-                meta["approved_gate"] = {
-                    "gate_id": gate.gate_id,
-                    "operator_id": user.user_id,
-                    "comment": body.comment,
-                }
-                meta["apply_results"] = apply_res
-                save_audit_step(
-                    step_id=f"step-{gate.run_id}-vuln-approval",
-                    run_id=gate.run_id,
-                    step_name="VULN_APPROVAL",
-                    status="completed",
-                    completed_at=now_iso,
-                    metadata_json={
-                        "certificate_id": gate.gate_id,
-                        "operator_id": user.user_id,
-                        "comment": body.comment,
-                        "applied": apply_res,
-                    },
-                )
-                save_audit_step(
-                    step_id=f"step-{gate.run_id}-5",
-                    run_id=gate.run_id,
-                    step_name="APPLY_OUTCOMES",
-                    status="completed",
-                    started_at=now_iso,
-                    completed_at=now_iso,
-                    records_processed=apply_res["approved_exceptions_applied"] + apply_res["escalated_tickets_applied"],
-                    metadata_json=apply_res,
-                )
-                upsert_audit_run(
-                    run_id=gate.run_id,
-                    control_id=gate.control_id,
-                    status="running",
-                    metadata_json=meta,
-                )
-                if gate.run_id in _RUNS_STORE:
-                    _RUNS_STORE[gate.run_id].status = "running"
-                await sse_broker.publish(
-                    "run.updated",
-                    {"run_id": gate.run_id, "status": "running", "control_id": gate.control_id, "stage": "APPLIED"},
-                )
-            elif body.decision == "rejected":
-                meta["stage"] = "REJECTED"
-                upsert_audit_run(
-                    run_id=gate.run_id,
-                    control_id=gate.control_id,
-                    status="blocked",
-                    error_message=f"Human approval rejected by {user.user_id}: {body.comment}",
-                    metadata_json=meta,
-                )
-                save_audit_step(
-                    step_id=f"step-{gate.run_id}-vuln-approval",
-                    run_id=gate.run_id,
-                    step_name="VULN_APPROVAL",
-                    status="rejected",
-                    completed_at=now_iso,
-                    error_message=body.comment,
-                    metadata_json={"reviewer": user.user_id, "decision": "rejected"},
-                )
-                if gate.run_id in _RUNS_STORE:
-                    _RUNS_STORE[gate.run_id].status = "blocked"
-                await sse_broker.publish(
-                    "run.updated",
-                    {"run_id": gate.run_id, "status": "blocked", "control_id": gate.control_id, "stage": "REJECTED"},
-                )
+            proposed = ((meta.get("review_snapshot") or {}).get("proposed_actions")) or []
+            per_action = "APPROVED" if body.decision == "approved" else "REJECTED"
+            decisions = {a["action_id"]: {"decision": per_action, "comment": body.comment or ""} for a in proposed}
+            reviewer = effective_approver if "@" in str(effective_approver) else f"{effective_approver}@bank.internal"
+            record_vuln_review_decisions(
+                gate.run_id,
+                reviewer,
+                decisions,
+                comment=body.comment or "",
+                gate_status=body.decision,
+            )
+            if gate.run_id in _RUNS_STORE:
+                _RUNS_STORE[gate.run_id].status = "running"
+            await sse_broker.publish(
+                "run.updated",
+                {"run_id": gate.run_id, "status": "running", "control_id": gate.control_id, "stage": "APPLIED"},
+            )
         else:
             if body.decision == "approved":
                 from sim.audit_store import save_audit_step, upsert_audit_run
