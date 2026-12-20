@@ -46,6 +46,8 @@ export const RunsPage: React.FC<RunsPageProps> = ({
   const [resumeModalControl, setResumeModalControl] = useState<ControlDefinitionDTO | null>(null);
   const [resumeRunId, setResumeRunId] = useState<string | null>(null);
   const [resumeStage, setResumeStage] = useState<'EVALUATED' | 'ARCHIVED' | 'VERIFIED' | 'APPROVED' | 'CLEANED' | 'COMPLETED' | undefined>(undefined);
+  // Test (evaluation) runs are prefixed TEST- and reopen into the read-only result view
+  const isEvaluationRun = (runId?: string | null) => Boolean(runId && runId.startsWith('TEST-'));
 
   const getStageFromSteps = (
     steps: any[] = [],
@@ -150,7 +152,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
     targetStage?: 'EVALUATED' | 'ARCHIVED' | 'VERIFIED' | 'APPROVED' | 'CLEANED' | 'COMPLETED'
   ) => {
     let stage = targetStage;
-    if (!stage) {
+    if (!stage && !isEvaluationRun(r.run_id)) {
       try {
         const resumeData = await resumeInteractiveRun(r.run_id);
         stage = resumeData.stage;
@@ -270,7 +272,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
-                          {isAuditor(currentUser) && r.status !== 'completed' ? (
+                          {isAuditor(currentUser) && r.status !== 'completed' && !isEvaluationRun(r.run_id) ? (
                             <span
                               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-100 text-slate-400 font-semibold text-[11px] border border-slate-200 cursor-not-allowed"
                               title="Auditors have read-only access and cannot execute runs"
@@ -292,8 +294,8 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                               }`}
                               title={r.status === 'completed' ? "View full audit details" : "Navigate directly into the process where it left off"}
                             >
-                              {r.status === 'completed' ? <Eye className="w-3 h-3 text-white" /> : <Play className="w-3 h-3 fill-white" />}
-                              <span>{r.status === 'running' ? 'Resume' : r.status === 'completed' ? 'View' : 'Open'}</span>
+                              {r.status === 'completed' || (isEvaluationRun(r.run_id) && r.status !== 'running') ? <Eye className="w-3 h-3 text-white" /> : <Play className="w-3 h-3 fill-white" />}
+                              <span>{r.status === 'running' ? 'Resume' : r.status === 'completed' || isEvaluationRun(r.run_id) ? 'View' : 'Open'}</span>
                             </button>
                           )}
                           <button
@@ -681,6 +683,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
             currentUser={currentUser || { user_id: 'reviewer', roles: ['control_reviewer'], email: 'reviewer@bank.internal' }}
             initialRunId={resumeRunId}
             initialStage={resumeStage}
+            mode={isEvaluationRun(resumeRunId) ? 'evaluate' : 'execute'}
             onClose={() => {
               setResumeModalControl(null);
               setResumeRunId(null);

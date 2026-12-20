@@ -13,6 +13,8 @@ import {
   uploadPolicyDocument,
   resumeInteractiveRun,
   fetchRunAudit,
+  evaluateArchivalControl,
+  fetchEvaluationResult,
   UploadedPolicyDTO,
 } from '../../api/client';
 import {
@@ -34,6 +36,8 @@ import {
   Database,
   Clock,
   ChevronRight,
+  FlaskConical,
+  XCircle,
 } from 'lucide-react';
 import { SelectExistingPolicyModal } from './SelectExistingPolicyModal';
 import { isApprover } from '../../utils/rbac';
@@ -48,6 +52,8 @@ interface ArchivalExecutionModalProps {
   initialPolicyId?: string;
   initialRunId?: string;
   initialStage?: 'EVALUATED' | 'ARCHIVED' | 'VERIFIED' | 'APPROVED' | 'CLEANED' | 'COMPLETED';
+  /** 'execute' (Run) performs archival actions; 'evaluate' (Test) only checks record placement. */
+  mode?: 'execute' | 'evaluate';
 }
 
 export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
@@ -60,9 +66,13 @@ export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
   initialPolicyId,
   initialRunId,
   initialStage,
+  mode = 'execute',
 }) => {
-  // Mode: 1 = Upload / Ingestion, 2 = Policy Analysis, 3 = Control Runs Console
-  const [viewMode, setViewMode] = useState<number>(initialRunId ? 3 : 1);
+  const isEvaluation = mode === 'evaluate';
+  // Mode: 1 = Upload / Ingestion, 2 = Policy Analysis, 3 = Control Runs Console, 4 = Evaluation Result
+  const [viewMode, setViewMode] = useState<number>(initialRunId ? (isEvaluation ? 4 : 3) : 1);
+  const [evaluationResult, setEvaluationResult] = useState<any>(null);
+  const [showAllEvalRecords, setShowAllEvalRecords] = useState<boolean>(false);
   const [policyText, setPolicyText] = useState<string>(initialPolicyText || '');
   const [fileName, setFileName] = useState<string>(initialFileName || 'policy_spec.txt');
   const [policyId, setPolicyId] = useState<string | null>(initialPolicyId || null);
@@ -174,8 +184,19 @@ export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
   }, [control.control_id, initialPolicyText, initialFileName, initialRunId]);
 
   // If initialRunId is provided, resume execution from the exact step where it left off
+  // Reopening a finished Test run: load its stored result instead of the execution console
   useEffect(() => {
-    if (!initialRunId) return;
+    if (!initialRunId || !isEvaluation) return;
+    setRunId(initialRunId);
+    setLoading(true);
+    fetchEvaluationResult(initialRunId)
+      .then((res) => setEvaluationResult(res))
+      .catch((err) => setError(err.message || 'Failed to load evaluation result'))
+      .finally(() => setLoading(false));
+  }, [initialRunId, isEvaluation]);
+
+  useEffect(() => {
+    if (!initialRunId || isEvaluation) return;
     setRunId(initialRunId);
     setViewMode(3); // Direct to Control Runs Console
     setIsResumingQueue(true);
@@ -374,7 +395,14 @@ export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
     setError(null);
     try {
       const editorEmail = currentUser.email || currentUser.user_id || 'operator@bank.internal';
-      const data = await interpretPolicy(control.control_id, policyText, fileName, policyId || undefined, editorEmail);
+      const data = await interpretPolicy(
+        control.control_id,
+        policyText,
+        fileName,
+        policyId || undefined,
+        editorEmail,
+        isEvaluation ? 'evaluation' : 'execution'
+      );
       setRunId(data.run_id);
       if (data.run_id) {
         localStorage.setItem(`controls_run_editor_${data.run_id}`, editorEmail);
@@ -413,6 +441,30 @@ export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
       setViewMode(3); // Show Control Runs Console (Screenshots 3, 4, 5)
     } catch (err: any) {
       setError(err.message || 'Failed to connect to execution database');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Test (evaluation) mode: Step 2 -> Result. Read-only; nothing in either table is modified.
+  const handleRunEvaluation = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const operator = currentUser.email || currentUser.user_id || 'operator@bank.internal';
+      const res = await evaluateArchivalControl(
+        control.control_id,
+        runId,
+        extractedData?.rules || [],
+        extractedData?.exceptions || [],
+        operator
+      );
+      setEvaluationResult(res);
+      setShowAllEvalRecords(false);
+      setViewMode(4);
+      onRunCompleted?.();
+    } catch (err: any) {
+      setError(err.message || 'Control evaluation failed');
     } finally {
       setLoading(false);
     }
@@ -643,7 +695,16 @@ AND legal_hold = 0;`,
         ? sqlScripts.archival_sql
         : sqlScripts.cleanup_sql;
 
-  const breadcrumbs = [
+  const breadcrumbs = isEvaluation
+    ? [
+        { name: 'Upload', active: viewMode === 1 },
+        { name: 'Analysis', active: viewMode >= 2 },
+        { name: 'Structured rules', active: viewMode >= 2 },
+        { name: 'Evaluation', active: viewMode === 4 },
+        { name: 'Pass / Fail', active: viewMode === 4 && Boolean(evaluationResult) },
+        { name: 'Audit evidence', active: viewMode === 4 && Boolean(evaluationResult?.evidence_id) },
+      ]
+    : [
     { name: 'Upload', active: viewMode === 1 },
     { name: 'Analysis', active: viewMode >= 2 },
     { name: 'Structured rules', active: viewMode >= 2 },
@@ -663,10 +724,21 @@ AND legal_hold = 0;`,
         {/* Top Dark Forest Green Banner (Matching User Screenshots) */}
         <div className="bg-[#064e3b] text-white px-6 py-2.5 flex items-center justify-between text-xs font-medium tracking-wide shrink-0">
           <div>
-            <span className="font-bold">Archive first. Verify. Then obtain human approval before source cleanup.</span>
-            <span className="text-emerald-200/90 ml-2 hidden sm:inline">
-              Source records are never removed without an approval on record.
-            </span>
+            {isEvaluation ? (
+              <>
+                <span className="font-bold">Control Test: verify records are placed according to policy rules.</span>
+                <span className="text-emerald-200/90 ml-2 hidden sm:inline">
+                  Read-only. No record is moved or deleted.
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="font-bold">Archive first. Verify. Then obtain human approval before source cleanup.</span>
+                <span className="text-emerald-200/90 ml-2 hidden sm:inline">
+                  Source records are never removed without an approval on record.
+                </span>
+              </>
+            )}
           </div>
           <button
             onClick={onClose}
@@ -1039,14 +1111,19 @@ AND legal_hold = 0;`,
                   Back
                 </button>
                 <button
-                  onClick={handleContinueToExecution}
+                  onClick={isEvaluation ? handleRunEvaluation : handleContinueToExecution}
                   disabled={loading}
                   className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#064e3b] hover:bg-emerald-800 text-white font-semibold text-xs shadow-md shadow-emerald-900/20 transition-all"
                 >
                   {loading ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Connecting Database...</span>
+                      <span>{isEvaluation ? 'Testing source & archive...' : 'Connecting Database...'}</span>
+                    </>
+                  ) : isEvaluation ? (
+                    <>
+                      <FlaskConical className="w-4 h-4" />
+                      <span>Run Control Test</span>
                     </>
                   ) : (
                     <>
@@ -1062,6 +1139,239 @@ AND legal_hold = 0;`,
           {/* ============================================================== */}
           {/* VIEW 3: CONTROL RUNS CONSOLE (SCREENSHOTS 3, 4, 5 MATCH)       */}
           {/* ============================================================== */}
+          {/* VIEW 4: CONTROL TEST (EVALUATION) RESULT                       */}
+          {viewMode === 4 && !evaluationResult && loading && (
+            <div className="flex flex-col items-center justify-center p-16 bg-white rounded-2xl border border-slate-200 shadow-xs space-y-3 my-8">
+              <Loader2 className="w-10 h-10 text-emerald-600 animate-spin" />
+              <p className="text-xs text-slate-500 font-mono">Loading test result for {runId}...</p>
+            </div>
+          )}
+          {viewMode === 4 && evaluationResult && (() => {
+            const ev = evaluationResult;
+            const passed = ev.verdict === 'PASS';
+            const records: any[] = ev.records || [];
+            const failing = records.filter((r) => r.failed);
+            const warnings = records.filter((r) => !r.failed);
+            const shownFailing = showAllEvalRecords ? failing : failing.slice(0, 15);
+            const issueLabel: Record<string, string> = {
+              ARCHIVED_RECORD_MISSING: 'Missing from archive',
+              ARCHIVE_RECORD_NOT_IN_MANIFEST: 'Not in integrity manifest',
+              EXEMPT_RECORD_ARCHIVED: 'Exempt record archived',
+              PREMATURE_ARCHIVAL: 'Archived too early',
+              ARCHIVE_INTEGRITY_MISMATCH: 'Full-row SHA-256 mismatch',
+              ARCHIVE_DATA_MISMATCH: 'Archive ≠ source',
+              OVERDUE_NOT_ARCHIVED: 'Overdue, not archived',
+              ARCHIVED_PENDING_SOURCE_CLEANUP: 'Pending source cleanup',
+            };
+            return (
+              <div className="space-y-5">
+                <div>
+                  <h2 className="text-xl font-bold text-slate-900 tracking-tight">Control Test Result</h2>
+                  <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                    {control.control_id} · {runId} · {ev.tables?.source} ↔ {ev.tables?.archive}
+                  </p>
+                </div>
+
+                {/* Verdict */}
+                <div
+                  className={`p-5 rounded-2xl border-2 flex items-start gap-4 ${passed ? 'bg-emerald-50 border-emerald-300' : 'bg-rose-50 border-rose-300'
+                    }`}
+                >
+                  {passed ? (
+                    <CheckCircle2 className="w-10 h-10 text-emerald-600 shrink-0" />
+                  ) : (
+                    <XCircle className="w-10 h-10 text-rose-600 shrink-0" />
+                  )}
+                  <div className="space-y-1.5">
+                    <div className={`text-lg font-extrabold tracking-tight ${passed ? 'text-emerald-900' : 'text-rose-900'}`}>
+                      CONTROL {passed ? 'PASSED' : 'FAILED'}
+                    </div>
+                    <p className={`text-xs leading-relaxed ${passed ? 'text-emerald-900' : 'text-rose-900'}`}>
+                      {ev.explanation}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Counts */}
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  {[
+                    { label: 'Records evaluated', value: ev.counts?.records_evaluated },
+                    { label: 'In source', value: ev.counts?.source_total },
+                    { label: 'In archive', value: ev.counts?.archive_total },
+                    { label: 'Correctly placed', value: (ev.counts?.correctly_archived ?? 0) + (ev.counts?.correctly_retained ?? 0) },
+                    { label: 'Misplaced / invalid', value: ev.counts?.failed_records, bad: (ev.counts?.failed_records ?? 0) > 0 },
+                  ].map((k) => (
+                    <div key={k.label} className="p-3 rounded-xl bg-white border border-slate-200">
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500">{k.label}</div>
+                      <div className={`text-xl font-bold mt-0.5 ${k.bad ? 'text-rose-700' : 'text-slate-900'}`}>{k.value ?? 0}</div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Rule-by-rule checks */}
+                <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-slate-200 text-xs font-bold text-slate-800">
+                    Rule checks · cutoff date {ev.cutoff_date}
+                  </div>
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 text-slate-500 text-[10px] uppercase tracking-wider">
+                      <tr>
+                        <th className="text-left px-4 py-2">Rule</th>
+                        <th className="text-left px-4 py-2">Check</th>
+                        <th className="text-right px-4 py-2">Failures</th>
+                        <th className="text-right px-4 py-2">Result</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(ev.checks || []).map((c: any) => (
+                        <tr key={c.check_id} className="border-t border-slate-100">
+                          <td className="px-4 py-2 font-mono text-emerald-800 whitespace-nowrap">{c.rule_ref}</td>
+                          <td className="px-4 py-2">
+                            <div className="font-semibold text-slate-800">{c.title}</div>
+                            <div className="text-[10px] text-slate-500 font-mono">{c.detail}</div>
+                          </td>
+                          <td className="px-4 py-2 text-right font-mono">{c.failures}</td>
+                          <td className="px-4 py-2 text-right">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${c.status === 'PASS'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200'
+                                }`}
+                            >
+                              {c.status}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Limitations */}
+                {(ev.notes || []).length > 0 && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+                    <div className="font-bold flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5" /> Test limitations
+                    </div>
+                    {ev.notes.map((n: string) => (
+                      <div key={n}>• {n}</div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Failing records */}
+                {failing.length > 0 && (
+                  <div className="bg-white rounded-2xl border border-rose-200 overflow-hidden">
+                    <div className="px-4 py-3 border-b border-rose-200 bg-rose-50/60 text-xs font-bold text-rose-900">
+                      Misplaced or inconsistent records ({failing.length})
+                    </div>
+                    <table className="w-full text-xs">
+                      <thead className="bg-slate-50 text-slate-500 text-[10px] uppercase tracking-wider">
+                        <tr>
+                          <th className="text-left px-4 py-2">Transaction</th>
+                          <th className="text-left px-4 py-2">Date</th>
+                          <th className="text-left px-4 py-2">Found in</th>
+                          <th className="text-left px-4 py-2">Expected in</th>
+                          <th className="text-left px-4 py-2">Issue</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {shownFailing.map((r) => (
+                          <tr key={r.transaction_id} className="border-t border-slate-100">
+                            <td className="px-4 py-2 font-mono font-semibold">{r.transaction_id}</td>
+                            <td className="px-4 py-2 font-mono">{r.date}</td>
+                            <td className="px-4 py-2">{r.location}</td>
+                            <td className="px-4 py-2">{r.expected_location}</td>
+                            <td className="px-4 py-2">
+                              <div className="flex flex-wrap gap-1">
+                                {r.issues.map((i: string) => (
+                                  <span key={i} className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-semibold">
+                                    {issueLabel[i] || i}
+                                  </span>
+                                ))}
+                                {(r.matched_exceptions || []).map((x: string) => (
+                                  <span key={x} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-mono">
+                                    {x}
+                                  </span>
+                                ))}
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {failing.length > 15 && (
+                      <button
+                        onClick={() => setShowAllEvalRecords((v) => !v)}
+                        className="w-full py-2 text-[11px] font-semibold text-rose-800 hover:bg-rose-50 border-t border-rose-100"
+                      >
+                        {showAllEvalRecords ? 'Show fewer' : `Show all ${failing.length} records`}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {warnings.length > 0 && (
+                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700">
+                    <span className="font-semibold">{warnings.length} record(s)</span> are correctly archived but still have a
+                    copy in source awaiting approved cleanup (not a failure).
+                  </div>
+                )}
+
+                {/* Audit */}
+                <div className="p-4 rounded-2xl bg-white border border-slate-200 text-xs space-y-1.5">
+                  <div className="font-bold text-slate-800 flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-700" /> Audit record
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 font-mono text-[11px] text-slate-600">
+                    <div>Run ID: <span className="text-slate-900">{runId}</span></div>
+                    <div>Evidence ID: <span className="text-slate-900">{ev.evidence_id}</span></div>
+                    <div>Tested by: <span className="text-slate-900">{ev.operator}</span></div>
+                    <div>Tested at: <span className="text-slate-900">{new Date(ev.evaluated_at).toLocaleString()}</span></div>
+                    {ev.ledger?.entry_hash && (
+                      <div className="sm:col-span-2 truncate" title={ev.ledger.entry_hash}>
+                        Ledger entry hash: <span className="text-slate-900">{ev.ledger.entry_hash}</span>
+                      </div>
+                    )}
+                  </div>
+                  {(ev.merkle_runs || []).length > 0 && (
+                    <div className="pt-2 space-y-1">
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-slate-500">
+                        Merkle roots ({ev.hash_spec})
+                      </div>
+                      {ev.merkle_runs.map((m: any) => (
+                        <div key={m.run_id} className="flex items-center gap-2 font-mono text-[11px] text-slate-600">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${m.match ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
+                              }`}
+                          >
+                            {m.match ? 'MATCH' : 'MISMATCH'}
+                          </span>
+                          <span className="text-slate-900">{m.run_id}</span>
+                          <span className="truncate" title={`recorded ${m.recorded_root}\nrecomputed ${m.recomputed_root}`}>
+                            {m.present_in_archive}/{m.leaf_count} rows · {String(m.recorded_root || '').slice(0, 16)}…
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <p className="text-[11px] text-slate-500 pt-1">
+                    Recorded in Control Runs and Audit Trail. Each failing record is logged as a finding.
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    onClick={onClose}
+                    className="px-5 py-2 rounded-xl bg-[#064e3b] hover:bg-emerald-800 text-white text-xs font-semibold"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
           {/* VIEW 3: LOADING SPINNER STATE ONLY WHEN RESUMING FROM QUEUE */}
           {viewMode === 3 && isResumingQueue && (loading || !previewData) && (
             <div className="flex flex-col items-center justify-center p-16 bg-white rounded-2xl border border-slate-200 shadow-xs space-y-4 my-8 min-h-[360px]">

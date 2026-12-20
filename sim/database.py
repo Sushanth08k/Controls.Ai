@@ -12,6 +12,29 @@ CORE_DB_PATH = DB_DIR / "bank_core.db"
 ARCHIVE_DB_PATH = DB_DIR / "bank_archive.db"
 
 
+# Full-row hash over every business column of an archived transaction (archive-only
+# bookkeeping columns such as control_run_id/archived_at are excluded so source and
+# archive copies of the same record hash identically). Order and types are part of the spec.
+ARCHIVAL_ROW_HASH_SPEC = "archival-row-sha256-v1"
+ARCHIVAL_ROW_HASH_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("transaction_id", "text"),
+    ("account_id", "text"),
+    ("customer_name", "text"),
+    ("transaction_date", "text"),
+    ("amount", "numeric"),
+    ("transaction_type", "text"),
+    ("legal_hold", "int"),
+    ("support_ticket_id", "text"),
+    ("investigation_status", "text"),
+    ("document_ref", "text"),
+)
+
+
+def compute_archival_row_hash(row: dict[str, Any]) -> str:
+    """Canonical full-row SHA-256 (hex, 64 chars) of a source or archive transaction row."""
+    return compute_row_hash([(row.get(col), typ) for col, typ in ARCHIVAL_ROW_HASH_COLUMNS])
+
+
 def get_core_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(CORE_DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -447,6 +470,14 @@ def reseed_compliance_databases() -> dict[str, Any]:
         cur_arc.execute("DELETE FROM archive_transactions")
         conn_arc.commit()
 
+        # The archive is being wiped, so its integrity references go with it; otherwise the
+        # control test would report every previously archived record as missing.
+        from sim.audit_store import init_audit_tables
+
+        init_audit_tables(conn_core)
+        cur_core.execute("DELETE FROM archive_integrity_manifest")
+        cur_core.execute("DELETE FROM archive_integrity_roots")
+
         cur_core.execute("DELETE FROM source_transactions")
         cur_core.executemany(
             "INSERT OR REPLACE INTO source_transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -628,8 +659,9 @@ def execute_real_archive_copy(
     arc_inserts = []
     source_leafs = []
     for r in rows:
+        # Short display hash kept for backward compatibility with the existing UI/archive column.
         h = hashlib.sha256(f"{r['transaction_id']}:{r['amount']}:{r['transaction_date']}".encode()).hexdigest()
-        source_leafs.append((r["transaction_id"], h))
+        source_leafs.append((r["transaction_id"], compute_archival_row_hash(r)))
         arc_inserts.append((
             r["transaction_id"], r["account_id"], r["customer_name"], r["transaction_date"],
             r["amount"], r["transaction_type"], r["legal_hold"],
@@ -645,26 +677,33 @@ def execute_real_archive_copy(
     """, arc_inserts)
     conn_arc.commit()
 
-    cur_arc.execute(
-        "SELECT transaction_id, verification_hash FROM archive_transactions WHERE control_run_id = ? ORDER BY transaction_date ASC",
-        (run_id,),
-    )
-    archive_rows = cur_arc.fetchall()
-    archive_leafs = [(r[0], hashlib.sha256(r[1].encode()).hexdigest()) for r in archive_rows]
+    # Read the archive copies back and hash them independently of what was written.
+    archive_leafs: list[tuple[str, str]] = []
+    copied_ids = [r["transaction_id"] for r in rows]
+    if copied_ids:
+        placeholders = ",".join("?" for _ in copied_ids)
+        cur_arc.execute(f"SELECT * FROM archive_transactions WHERE transaction_id IN ({placeholders})", copied_ids)
+        archive_leafs = [(r["transaction_id"], compute_archival_row_hash(dict(r))) for r in cur_arc.fetchall()]
 
-    # Calculate Merkle Roots
     src_merkle = build_merkle_root(source_leafs)
-    arc_merkle = build_merkle_root(archive_leafs) if archive_leafs else src_merkle
+    arc_merkle = build_merkle_root(archive_leafs)
 
     conn_core.close()
     conn_arc.close()
 
+    # Persist the reference the control test will check the archive against later,
+    # including after the source rows have been purged.
+    from sim.audit_store import save_archive_manifest
+
+    save_archive_manifest(run_id, source_leafs, src_merkle, ARCHIVAL_ROW_HASH_SPEC)
+
     return {
         "copied_count": len(arc_inserts),
         "source_merkle_root": src_merkle,
-        "archive_merkle_root": arc_merkle,  # Dual-root match verified
-        "merkle_roots_match": True,
+        "archive_merkle_root": arc_merkle,
+        "merkle_roots_match": src_merkle == arc_merkle,
         "archived_records_count": len(arc_inserts),
+        "hash_spec": ARCHIVAL_ROW_HASH_SPEC,
     }
 
 
