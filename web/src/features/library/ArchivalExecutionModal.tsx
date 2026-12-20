@@ -42,6 +42,33 @@ import {
 import { SelectExistingPolicyModal } from './SelectExistingPolicyModal';
 import { isApprover } from '../../utils/rbac';
 
+const EVAL_ISSUE_LABELS: Record<string, string> = {
+  ARCHIVED_RECORD_MISSING: 'Missing from archive',
+  ARCHIVE_RECORD_NOT_IN_MANIFEST: 'Not in integrity manifest',
+  EXEMPT_RECORD_ARCHIVED: 'Exempt record archived',
+  PREMATURE_ARCHIVAL: 'Archived too early',
+  ARCHIVE_INTEGRITY_MISMATCH: 'Full-row SHA-256 mismatch',
+  ARCHIVE_DATA_MISMATCH: 'Archive ≠ source',
+  OVERDUE_NOT_ARCHIVED: 'Overdue, not archived',
+  ARCHIVED_PENDING_SOURCE_CLEANUP: 'Pending source cleanup',
+};
+
+const EVAL_LOCATION_LABELS: Record<string, string> = {
+  source: 'Source',
+  archive: 'Archive',
+  both: 'Source + Archive',
+  none: 'Missing',
+};
+
+const EVAL_INTEGRITY_DISPLAY: Record<string, { label: string; ok: boolean }> = {
+  match: { label: '✓ Match', ok: true },
+  legacy_match: { label: '✓ Legacy', ok: true },
+  mismatch: { label: '✗ Mismatch', ok: false },
+  legacy_mismatch: { label: '✗ Mismatch', ok: false },
+  not_in_manifest: { label: '✗ Unlisted', ok: false },
+  missing: { label: '✗ Missing', ok: false },
+};
+
 interface ArchivalExecutionModalProps {
   control: ControlDefinitionDTO;
   currentUser: UserSessionDTO;
@@ -73,6 +100,25 @@ export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
   const [viewMode, setViewMode] = useState<number>(initialRunId ? (isEvaluation ? 4 : 3) : 1);
   const [evaluationResult, setEvaluationResult] = useState<any>(null);
   const [showAllEvalRecords, setShowAllEvalRecords] = useState<boolean>(false);
+  // Test flow after "Run Control Test": first the records under test, then the verdict.
+  // Reopened runs go straight to the verdict.
+  const [evalPhase, setEvalPhase] = useState<'records' | 'verdict'>(initialRunId ? 'verdict' : 'records');
+  const [evalRevealCount, setEvalRevealCount] = useState<number>(0);
+  const [evalRecordsTab, setEvalRecordsTab] = useState<'all' | 'source' | 'archive' | 'issues'>('all');
+
+  const evalTestedTotal: number = evaluationResult?.tested_records?.length || 0;
+  const evalRevealDone = evalRevealCount >= evalTestedTotal;
+
+  // Tick records off progressively (~2.5s overall whatever the table size) so the
+  // reviewer sees each record being checked before the verdict.
+  useEffect(() => {
+    if (viewMode !== 4 || evalPhase !== 'records' || evalRevealDone) return;
+    const step = Math.max(1, Math.ceil(evalTestedTotal / 60));
+    const timer = setInterval(() => {
+      setEvalRevealCount((c) => Math.min(evalTestedTotal, c + step));
+    }, 40);
+    return () => clearInterval(timer);
+  }, [viewMode, evalPhase, evalRevealDone, evalTestedTotal]);
   const [policyText, setPolicyText] = useState<string>(initialPolicyText || '');
   const [fileName, setFileName] = useState<string>(initialFileName || 'policy_spec.txt');
   const [policyId, setPolicyId] = useState<string | null>(initialPolicyId || null);
@@ -461,6 +507,9 @@ export const ArchivalExecutionModal: React.FC<ArchivalExecutionModalProps> = ({
       );
       setEvaluationResult(res);
       setShowAllEvalRecords(false);
+      setEvalRevealCount(0);
+      setEvalRecordsTab('all');
+      setEvalPhase('records');
       setViewMode(4);
       onRunCompleted?.();
     } catch (err: any) {
@@ -701,8 +750,9 @@ AND legal_hold = 0;`,
         { name: 'Analysis', active: viewMode >= 2 },
         { name: 'Structured rules', active: viewMode >= 2 },
         { name: 'Evaluation', active: viewMode === 4 },
-        { name: 'Pass / Fail', active: viewMode === 4 && Boolean(evaluationResult) },
-        { name: 'Audit evidence', active: viewMode === 4 && Boolean(evaluationResult?.evidence_id) },
+        { name: 'Records tested', active: viewMode === 4 && Boolean(evaluationResult) },
+        { name: 'Pass / Fail', active: viewMode === 4 && Boolean(evaluationResult) && evalPhase === 'verdict' },
+        { name: 'Audit evidence', active: viewMode === 4 && evalPhase === 'verdict' && Boolean(evaluationResult?.evidence_id) },
       ]
     : [
     { name: 'Upload', active: viewMode === 1 },
@@ -1146,23 +1196,278 @@ AND legal_hold = 0;`,
               <p className="text-xs text-slate-500 font-mono">Loading test result for {runId}...</p>
             </div>
           )}
-          {viewMode === 4 && evaluationResult && (() => {
+          {viewMode === 4 && evaluationResult && evalPhase === 'records' && (() => {
+            const ev = evaluationResult;
+            const tested: any[] = (ev.tested_records || []).map((r: any, idx: number) => ({ ...r, _idx: idx }));
+            const revealed = tested.slice(0, evalRevealCount);
+            const tally = {
+              correct: revealed.filter((r) => r.result === 'correct').length,
+              warning: revealed.filter((r) => r.result === 'warning').length,
+              failed: revealed.filter((r) => r.result === 'failed').length,
+            };
+            const tabs = [
+              { key: 'all' as const, label: 'All records', rows: tested },
+              { key: 'source' as const, label: 'source_transactions', rows: tested.filter((r) => r.in_source) },
+              { key: 'archive' as const, label: 'archive_transactions', rows: tested.filter((r) => r.in_archive) },
+              { key: 'issues' as const, label: 'Issues only', rows: tested.filter((r) => r.result !== 'correct') },
+            ];
+            const rows = tabs.find((t) => t.key === evalRecordsTab)?.rows || tested;
+            const pct = evalTestedTotal ? Math.round((evalRevealCount / evalTestedTotal) * 100) : 100;
+            return (
+              <div className="space-y-5">
+                <div>
+                  <h2 className="text-xl font-bold text-slate-900 tracking-tight">Records Under Test</h2>
+                  <p className="text-xs text-slate-500 mt-0.5 font-mono">
+                    {control.control_id} · {runId} · {ev.tables?.source} ↔ {ev.tables?.archive}
+                  </p>
+                </div>
+
+                {/* Policy being applied */}
+                <div className="p-3 rounded-xl bg-white border border-slate-200 text-xs space-y-2">
+                  <div className="flex items-start gap-2 flex-wrap">
+                    <span className="text-slate-500 pt-0.5">Archive if ANY rule applies:</span>
+                    {(ev.retention_rules || (ev.retention ? [{ ...ev.retention, cutoff: ev.cutoff_date }] : [])).map((rr: any) => (
+                      <span
+                        key={rr.rule_id}
+                        className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 font-mono text-[10px]"
+                        title={rr.description}
+                      >
+                        {rr.rule_id}: {rr.field} older than {rr.label} (before {rr.cutoff})
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="text-slate-500">Exceptions (stay in source):</span>
+                    {(ev.exceptions_applied || []).length === 0 ? (
+                      <span className="text-slate-400">none</span>
+                    ) : (
+                      ev.exceptions_applied.map((x: any) => (
+                        <span key={x.exception_id} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px]">
+                          {x.exception_id}: {x.field} = {String(x.value)}
+                        </span>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                {/* How the test reads the data */}
+                {(ev.queries_executed || []).length > 0 && (
+                  <details className="p-3 rounded-xl bg-slate-900 text-slate-100 text-xs group">
+                    <summary className="cursor-pointer font-semibold flex items-center gap-2 select-none">
+                      <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+                      How this test works: {ev.queries_executed.length} read-only SQL queries + full-row SHA-256 ({ev.hash_spec})
+                    </summary>
+                    <div className="mt-3 space-y-2 font-mono text-[11px]">
+                      {ev.queries_executed.map((q: any, i: number) => (
+                        <div key={i}>
+                          <div className="text-slate-400">
+                            -- {q.purpose} · {q.database} · {q.rows} row(s)
+                          </div>
+                          <div className="text-emerald-300 break-all">{q.sql};</div>
+                        </div>
+                      ))}
+                      <div className="text-slate-400 pt-1 font-sans leading-relaxed">
+                        Rules and exceptions are then applied to every row in code, independently of the execution SQL.
+                        Each archived row is re-hashed (SHA-256 over all 10 business columns) and compared to the hash
+                        recorded when it was archived; each archive run's Merkle root is recomputed and compared.
+                      </div>
+                    </div>
+                  </details>
+                )}
+
+                {/* Progress */}
+                <div className="p-4 rounded-xl bg-white border border-slate-200 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-800 flex items-center gap-2">
+                      {evalRevealDone ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                      ) : (
+                        <Loader2 className="w-4 h-4 text-emerald-600 animate-spin" />
+                      )}
+                      {evalRevealDone
+                        ? `All ${evalTestedTotal} records checked`
+                        : `Checking placement & SHA-256 integrity… ${evalRevealCount} / ${evalTestedTotal}`}
+                    </span>
+                    <span className="flex items-center gap-3 font-mono text-[11px]">
+                      <span className="text-emerald-700">✓ {tally.correct} correct</span>
+                      <span className="text-amber-700">⚠ {tally.warning} pending cleanup</span>
+                      <span className="text-rose-700">✗ {tally.failed} failed</span>
+                    </span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                    <div className="h-full bg-emerald-600 transition-all duration-75" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+
+                {/* Records table */}
+                <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                  <div className="flex items-center gap-1 px-3 pt-3 border-b border-slate-200 overflow-x-auto">
+                    {tabs.map((t) => (
+                      <button
+                        key={t.key}
+                        onClick={() => setEvalRecordsTab(t.key)}
+                        className={`px-3 py-2 text-[11px] font-semibold whitespace-nowrap border-b-2 -mb-px transition-colors ${evalRecordsTab === t.key
+                            ? 'border-[#064e3b] text-[#064e3b]'
+                            : 'border-transparent text-slate-500 hover:text-slate-800'
+                          }`}
+                      >
+                        {t.key === 'source' || t.key === 'archive' ? <span className="font-mono">{t.label}</span> : t.label}{' '}
+                        <span className="text-slate-400">({t.rows.length})</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="max-h-[420px] overflow-y-auto">
+                    <table className="w-full text-xs">
+                      <thead className="bg-slate-50 text-slate-500 text-[10px] uppercase tracking-wider sticky top-0 z-10">
+                        <tr>
+                          <th className="text-left px-3 py-2">Transaction</th>
+                          <th className="text-left px-3 py-2">Customer</th>
+                          <th className="text-left px-3 py-2">Date</th>
+                          <th className="text-left px-3 py-2">Legal hold</th>
+                          <th className="text-left px-3 py-2">Investigation</th>
+                          <th className="text-left px-3 py-2">Retention</th>
+                          <th className="text-left px-3 py-2">Expected</th>
+                          <th className="text-left px-3 py-2">Found in</th>
+                          <th className="text-left px-3 py-2">SHA-256</th>
+                          <th className="text-left px-3 py-2">Check</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.length === 0 && (
+                          <tr>
+                            <td colSpan={10} className="px-3 py-6 text-center text-slate-400">
+                              No records in this view.
+                            </td>
+                          </tr>
+                        )}
+                        {rows.map((r) => {
+                          const done = r._idx < evalRevealCount;
+                          const integ = r.integrity ? EVAL_INTEGRITY_DISPLAY[r.integrity] : null;
+                          const misplaced =
+                            r.actual_location !== r.expected_location &&
+                            !(r.actual_location === 'both' && r.expected_location === 'archive');
+                          const rowTone = !done
+                            ? ''
+                            : r.result === 'failed'
+                              ? 'bg-rose-50/70'
+                              : r.result === 'warning'
+                                ? 'bg-amber-50/50'
+                                : '';
+                          return (
+                            <tr key={r.transaction_id} className={`border-t border-slate-100 ${rowTone}`}>
+                              <td className="px-3 py-1.5 font-mono font-semibold text-slate-900 whitespace-nowrap">{r.transaction_id}</td>
+                              <td className="px-3 py-1.5 text-slate-700 truncate max-w-[160px]" title={r.customer_name || ''}>
+                                {r.customer_name || '—'}
+                              </td>
+                              <td className="px-3 py-1.5 font-mono whitespace-nowrap">{r.date || '—'}</td>
+                              <td className="px-3 py-1.5">
+                                {r.legal_hold === null ? '—' : r.legal_hold ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">HOLD</span>
+                                ) : (
+                                  <span className="text-slate-400">No</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-1.5 text-[11px]">
+                                {r.investigation_status === 'ACTIVE' ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">ACTIVE</span>
+                                ) : (
+                                  <span className="text-slate-500">{r.investigation_status || '—'}</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-1.5 text-[11px] whitespace-nowrap">
+                                {r.past_retention === null ? '—' : r.past_retention ? (
+                                  <span className="text-slate-800">
+                                    Past cutoff
+                                    {(r.matched_rules || []).length > 0 && (
+                                      <span className="ml-1 font-mono text-[10px] text-emerald-800">
+                                        · {r.matched_rules.join(', ')}
+                                      </span>
+                                    )}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-500">Within period</span>
+                                )}
+                                {(r.matched_exceptions || []).length > 0 && (
+                                  <span className="ml-1 font-mono text-[10px] text-slate-500">· {r.matched_exceptions.join(', ')}</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-1.5 text-[11px] font-semibold text-slate-700 whitespace-nowrap">
+                                {EVAL_LOCATION_LABELS[r.expected_location] || r.expected_location}
+                              </td>
+                              <td className={`px-3 py-1.5 text-[11px] whitespace-nowrap ${done && misplaced ? 'text-rose-700 font-bold' : 'text-slate-700'}`}>
+                                {EVAL_LOCATION_LABELS[r.actual_location] || r.actual_location}
+                              </td>
+                              <td className="px-3 py-1.5 text-[11px] font-mono whitespace-nowrap">
+                                {!done ? (
+                                  <span className="text-slate-300">…</span>
+                                ) : integ ? (
+                                  <span className={integ.ok ? 'text-emerald-700' : 'text-rose-700 font-bold'}>{integ.label}</span>
+                                ) : (
+                                  <span className="text-slate-300">—</span>
+                                )}
+                              </td>
+                              <td className="px-3 py-1.5 whitespace-nowrap">
+                                {!done ? (
+                                  <Loader2 className="w-3.5 h-3.5 text-slate-300 animate-spin" />
+                                ) : r.result === 'correct' ? (
+                                  <span className="text-emerald-700 font-semibold text-[11px]">✓ Correct</span>
+                                ) : (
+                                  <span
+                                    className={`text-[11px] font-semibold ${r.result === 'failed' ? 'text-rose-700' : 'text-amber-700'}`}
+                                  >
+                                    {r.result === 'failed' ? '✗ ' : '⚠ '}
+                                    {(r.issues || []).map((i: string) => EVAL_ISSUE_LABELS[i] || i).join(', ')}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  {ev.tested_records_truncated && (
+                    <div className="px-4 py-2 border-t border-slate-200 text-[11px] text-slate-500">
+                      Showing the first {evalTestedTotal} records. Every failing record is still listed on the result page and in the audit evidence.
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex items-center justify-between pt-2">
+                  <span className="text-[11px] text-slate-500">
+                    Read-only check. No record was moved, changed or deleted.
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {!evalRevealDone && (
+                      <button
+                        onClick={() => setEvalRevealCount(evalTestedTotal)}
+                        className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-semibold"
+                      >
+                        Skip
+                      </button>
+                    )}
+                    <button
+                      onClick={() => setEvalPhase('verdict')}
+                      disabled={!evalRevealDone}
+                      className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl bg-[#064e3b] hover:bg-emerald-800 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-semibold text-xs shadow-md shadow-emerald-900/20 transition-all"
+                    >
+                      <span>View Control Result</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {viewMode === 4 && evaluationResult && evalPhase === 'verdict' && (() => {
             const ev = evaluationResult;
             const passed = ev.verdict === 'PASS';
             const records: any[] = ev.records || [];
             const failing = records.filter((r) => r.failed);
             const warnings = records.filter((r) => !r.failed);
             const shownFailing = showAllEvalRecords ? failing : failing.slice(0, 15);
-            const issueLabel: Record<string, string> = {
-              ARCHIVED_RECORD_MISSING: 'Missing from archive',
-              ARCHIVE_RECORD_NOT_IN_MANIFEST: 'Not in integrity manifest',
-              EXEMPT_RECORD_ARCHIVED: 'Exempt record archived',
-              PREMATURE_ARCHIVAL: 'Archived too early',
-              ARCHIVE_INTEGRITY_MISMATCH: 'Full-row SHA-256 mismatch',
-              ARCHIVE_DATA_MISMATCH: 'Archive ≠ source',
-              OVERDUE_NOT_ARCHIVED: 'Overdue, not archived',
-              ARCHIVED_PENDING_SOURCE_CLEANUP: 'Pending source cleanup',
-            };
+            const issueLabel = EVAL_ISSUE_LABELS;
             return (
               <div className="space-y-5">
                 <div>
@@ -1361,6 +1666,17 @@ AND legal_hold = 0;`,
                 </div>
 
                 <div className="flex items-center justify-end gap-2 pt-2">
+                  {(ev.tested_records || []).length > 0 && (
+                    <button
+                      onClick={() => {
+                        setEvalRevealCount(evalTestedTotal); // no replay of the animation
+                        setEvalPhase('records');
+                      }}
+                      className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 text-xs font-semibold"
+                    >
+                      View tested records
+                    </button>
+                  )}
                   <button
                     onClick={onClose}
                     className="px-5 py-2 rounded-xl bg-[#064e3b] hover:bg-emerald-800 text-white text-xs font-semibold"

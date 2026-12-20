@@ -43,6 +43,10 @@ FIDELITY_FIELDS = (
     "document_ref",
 )
 
+# Every tested record is returned (and kept in evidence) up to this many rows; failing
+# records are always returned in full via "records".
+MAX_TESTED_RECORDS = 2000
+
 _TRUE_WORDS = {"true", "yes", "1", "y", "active", "on"}
 _FALSE_WORDS = {"false", "no", "0", "n", "off", "inactive"}
 
@@ -143,39 +147,53 @@ def _value_matches(actual: Any, operator: str, expected: Any) -> bool:
     return eq
 
 
-def _resolve_retention(rules: list[dict[str, Any]], columns: set[str], notes: list[str]) -> dict[str, Any]:
-    """Pick the age-based ARCHIVE rule; fall back to 5 years on transaction_date."""
+def _resolve_retention_rules(
+    rules: list[dict[str, Any]], columns: set[str], notes: list[str], now: datetime.datetime
+) -> list[dict[str, Any]]:
+    """Every age-based ARCHIVE rule in the policy, each with its own cutoff date.
+
+    A record must be archived if ANY of these rules applies to it (each rule is an
+    independent obligation), so all of them are evaluated, not just the first.
+    Falls back to 5 years on transaction_date when the policy has none.
+    """
+    resolved: list[dict[str, Any]] = []
     for r in rules:
         cond = r.get("condition") or {}
         action = str(r.get("action", "")).upper()
-        if str(cond.get("operator", "")).upper() == "OLDER_THAN" and action in ("ARCHIVE", ""):
-            days = _to_days(cond.get("value"), cond.get("unit"))
-            if days is None:
-                continue
-            field = str(cond.get("field") or DEFAULT_DATE_FIELD)
-            if field not in columns:
-                notes.append(
-                    f"{r.get('rule_id', 'Rule')}: field '{field}' is not a column of {SOURCE_TABLE}; "
-                    f"evaluated against '{DEFAULT_DATE_FIELD}' instead."
-                )
-                field = DEFAULT_DATE_FIELD
-            return {
-                "rule_id": r.get("rule_id", "RULE-001"),
-                "description": r.get("description", ""),
-                "field": field,
-                "days": days,
-                "label": f"{cond.get('value')} {cond.get('unit') or 'years'}",
-                "from_policy": True,
-            }
+        if str(cond.get("operator", "")).upper() != "OLDER_THAN" or action not in ("ARCHIVE", ""):
+            continue
+        days = _to_days(cond.get("value"), cond.get("unit"))
+        if days is None:
+            notes.append(f"{r.get('rule_id', 'Rule')}: threshold '{cond.get('value')}' is not a number; rule skipped.")
+            continue
+        field = str(cond.get("field") or DEFAULT_DATE_FIELD)
+        if field not in columns:
+            notes.append(
+                f"{r.get('rule_id', 'Rule')}: field '{field}' is not a column of {SOURCE_TABLE}; "
+                f"evaluated against '{DEFAULT_DATE_FIELD}' instead."
+            )
+            field = DEFAULT_DATE_FIELD
+        resolved.append({
+            "rule_id": r.get("rule_id") or f"RULE-{len(resolved) + 1:03d}",
+            "description": r.get("description", ""),
+            "field": field,
+            "days": days,
+            "label": f"{cond.get('value')} {cond.get('unit') or 'years'}",
+            "cutoff": (now - datetime.timedelta(days=days)).strftime("%Y-%m-%d"),
+            "from_policy": True,
+        })
+    if resolved:
+        return resolved
     notes.append("No age-based ARCHIVE rule was extracted; defaulted to 5 years on transaction_date.")
-    return {
+    return [{
         "rule_id": "DEFAULT",
         "description": "Default retention threshold (no explicit rule extracted)",
         "field": DEFAULT_DATE_FIELD,
         "days": 5 * 365,
         "label": "5 years",
+        "cutoff": (now - datetime.timedelta(days=5 * 365)).strftime("%Y-%m-%d"),
         "from_policy": False,
-    }
+    }]
 
 
 def _resolve_exceptions(
@@ -210,14 +228,21 @@ def _matched_exceptions(row: dict[str, Any], exceptions: list[dict[str, Any]]) -
     ]
 
 
-def _fetch(conn_factory: Any, table: str) -> tuple[list[dict[str, Any]], set[str]]:
+def _fetch(
+    conn_factory: Any, table: str, db_label: str, log: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Read a whole table. Rules are applied in Python afterwards, deliberately not in SQL,
+    so the test does not share query logic with the execution step it is checking."""
     conn = conn_factory()
     try:
         cur = conn.cursor()
         cur.execute(f"PRAGMA table_info({table})")
         cols = {r[1] for r in cur.fetchall()}
-        cur.execute(f"SELECT * FROM {table}")
-        return [dict(r) for r in cur.fetchall()], cols
+        sql = f"SELECT * FROM {table}"
+        cur.execute(sql)
+        rows = [dict(r) for r in cur.fetchall()]
+        log.append({"database": db_label, "sql": sql, "rows": len(rows), "purpose": f"Read every {table} record"})
+        return rows, cols
     finally:
         conn.close()
 
@@ -236,18 +261,36 @@ def evaluate_archival_placement(
     now = as_of or datetime.datetime.now(datetime.timezone.utc)
     notes: list[str] = []
 
-    source_rows, source_cols = _fetch(get_core_connection, SOURCE_TABLE)
-    archive_rows, _ = _fetch(get_archive_connection, ARCHIVE_TABLE)
+    queries: list[dict[str, Any]] = []
+    source_rows, source_cols = _fetch(get_core_connection, SOURCE_TABLE, "bank_core.db", queries)
+    archive_rows, _ = _fetch(get_archive_connection, ARCHIVE_TABLE, "bank_archive.db", queries)
 
-    retention = _resolve_retention(rules or [], source_cols, notes)
+    retention_rules = _resolve_retention_rules(rules or [], source_cols, notes, now)
     excs = _resolve_exceptions(exceptions or [], source_cols, notes)
-    cutoff = (now - datetime.timedelta(days=retention["days"])).strftime("%Y-%m-%d")
-    date_field = retention["field"]
+    # Summary values: the most inclusive rule (latest cutoff) decides the effective boundary
+    # when every rule uses the same date field.
+    retention = max(retention_rules, key=lambda r: r["cutoff"])
+    cutoff = retention["cutoff"]
+
+    def _matched_rules(row: dict[str, Any]) -> list[str]:
+        out = []
+        for rr in retention_rules:
+            d = str(row.get(rr["field"]) or "")[:10]
+            if d and d < rr["cutoff"]:
+                out.append(rr["rule_id"])
+        return out
 
     src_by_id = {str(r[ID_FIELD]): r for r in source_rows}
     arc_by_id = {str(r[ID_FIELD]): r for r in archive_rows}
 
     manifests = load_archive_manifests()
+    queries.append({
+        "database": "bank_core.db",
+        "sql": "SELECT run_id, transaction_id, row_sha256 FROM archive_integrity_manifest; "
+        "SELECT run_id, merkle_root, leaf_count, hash_spec FROM archive_integrity_roots",
+        "rows": sum(len(m["leaves"]) for m in manifests.values()),
+        "purpose": "Load SHA-256 hashes and Merkle roots recorded at archival time",
+    })
     # A record re-archived by a later run is listed in more than one manifest; it is
     # only missing if it is absent from the archive altogether.
     manifested_ids = {tid for m in manifests.values() for tid in m["leaves"]}
@@ -256,6 +299,8 @@ def evaluate_archival_placement(
     archive_hashes = {rid: compute_archival_row_hash(r) for rid, r in arc_by_id.items()}
 
     records: list[dict[str, Any]] = []
+    # One row per record examined, failing or not, for the "records under test" view.
+    tested: list[dict[str, Any]] = []
     counts = {
         "source_total": len(source_rows),
         "archive_total": len(archive_rows),
@@ -267,6 +312,23 @@ def evaluate_archival_placement(
     for rid in sorted(missing_ids - set(src_by_id)):
         # Archived, then lost from the archive, and no longer in source either: data loss.
         runs = sorted(r for r, m in manifests.items() if rid in m["leaves"])
+        tested.append({
+            "transaction_id": rid,
+            "customer_name": None,
+            "date": "",
+            "amount": None,
+            "legal_hold": None,
+            "investigation_status": None,
+            "in_source": False,
+            "in_archive": False,
+            "past_retention": None,
+            "matched_exceptions": [],
+            "expected_location": "archive",
+            "actual_location": "none",
+            "integrity": "missing",
+            "issues": [FAIL_MISSING],
+            "result": "failed",
+        })
         records.append({
             "transaction_id": rid,
             "location": "none",
@@ -285,8 +347,9 @@ def evaluate_archival_placement(
         src = src_by_id.get(rid)
         arc = arc_by_id.get(rid)
         basis = src or arc  # archive copies carry the same policy fields
-        rec_date = str(basis.get(date_field) or basis.get(DEFAULT_DATE_FIELD) or "")[:10]
-        past_retention = bool(rec_date) and rec_date < cutoff
+        rec_date = str(basis.get(retention["field"]) or basis.get(DEFAULT_DATE_FIELD) or "")[:10]
+        rules_hit = _matched_rules(basis)
+        past_retention = bool(rules_hit)
         hit = _matched_exceptions(basis, excs)
         for h in hit:
             exception_hits[h] += 1
@@ -294,6 +357,7 @@ def evaluate_archival_placement(
 
         location = "both" if (src and arc) else ("archive" if arc else "source")
         issues: list[str] = []
+        integrity: str | None = None  # only meaningful for records present in the archive
 
         if arc:
             if hit:
@@ -306,12 +370,19 @@ def evaluate_archival_placement(
                 recorded = manifest["leaves"].get(rid)
                 if recorded is None:
                     issues.append(FAIL_UNMANIFESTED)
+                    integrity = "not_in_manifest"
                 elif recorded != archive_hashes[rid]:
                     issues.append(FAIL_INTEGRITY)
+                    integrity = "mismatch"
+                else:
+                    integrity = "match"
             else:
                 legacy_runs.add(arc_run or "(no run id)")
                 if arc.get("verification_hash") != _legacy_short_hash(arc):
                     issues.append(FAIL_INTEGRITY)
+                    integrity = "legacy_mismatch"
+                else:
+                    integrity = "legacy_match"
             if src:
                 diffs = [
                     f for f in FIDELITY_FIELDS
@@ -335,6 +406,25 @@ def evaluate_archival_placement(
         elif not failing and location == "both":
             counts["correctly_archived"] += 1
 
+        tested.append({
+            "transaction_id": rid,
+            "customer_name": basis.get("customer_name"),
+            "date": rec_date,
+            "amount": basis.get("amount"),
+            "legal_hold": bool(basis.get("legal_hold")) if basis.get("legal_hold") is not None else None,
+            "investigation_status": basis.get("investigation_status"),
+            "in_source": bool(src),
+            "in_archive": bool(arc),
+            "past_retention": past_retention,
+            "matched_rules": rules_hit,
+            "matched_exceptions": hit,
+            "expected_location": "archive" if should_archive else "source",
+            "actual_location": location,
+            "integrity": integrity,
+            "issues": issues,
+            "result": "failed" if failing else ("warning" if issues else "correct"),
+        })
+
         if issues:
             records.append({
                 "transaction_id": rid,
@@ -343,6 +433,7 @@ def evaluate_archival_placement(
                 "amount": basis.get("amount"),
                 "customer_name": basis.get("customer_name"),
                 "past_retention": past_retention,
+                "matched_rules": rules_hit,
                 "matched_exceptions": hit,
                 "expected_location": "archive" if should_archive else "source",
                 "issues": issues,
@@ -388,19 +479,21 @@ def evaluate_archival_placement(
     def _cnt(cat: str) -> int:
         return by_category.get(cat, 0)
 
+    rule_ids = ", ".join(r["rule_id"] for r in retention_rules)
+    rule_conditions = "; ".join(f"{r['rule_id']}: {r['field']} < {r['cutoff']}" for r in retention_rules)
     checks = [
         {
             "check_id": "CHK-RETENTION",
-            "rule_ref": retention["rule_id"],
-            "title": f"Records older than {retention['label']} are archived",
-            "detail": f"{date_field} < {cutoff}, excluding policy exceptions",
+            "rule_ref": rule_ids,
+            "title": "Records matching any archive rule are archived",
+            "detail": f"{rule_conditions} (excluding policy exceptions)",
             "failures": _cnt(FAIL_OVERDUE),
         },
         {
             "check_id": "CHK-PREMATURE",
-            "rule_ref": retention["rule_id"],
-            "title": f"No record younger than {retention['label']} is archived",
-            "detail": f"archived records must have {date_field} < {cutoff}",
+            "rule_ref": rule_ids,
+            "title": "No record is archived unless an archive rule applies",
+            "detail": f"each archived record must satisfy at least one of: {rule_conditions}",
             "failures": _cnt(FAIL_PREMATURE),
         },
     ]
@@ -453,7 +546,7 @@ def evaluate_archival_placement(
     verdict = "PASS" if not failed_records and not bad_roots else "FAIL"
 
     explanation = _build_explanation(
-        verdict, retention, cutoff, excs, counts, by_category, notes, len(failed_records), len(bad_roots)
+        verdict, retention_rules, excs, counts, by_category, notes, len(failed_records), len(bad_roots)
     )
 
     return {
@@ -462,7 +555,9 @@ def evaluate_archival_placement(
         "evaluated_at": now.isoformat(),
         "cutoff_date": cutoff,
         "retention": retention,
+        "retention_rules": retention_rules,
         "exceptions_applied": excs,
+        "queries_executed": queries,
         "counts": {
             **counts,
             "records_evaluated": len(set(src_by_id) | set(arc_by_id)),
@@ -477,6 +572,8 @@ def evaluate_archival_placement(
         "merkle_runs": merkle_runs,
         "hash_spec": ARCHIVAL_ROW_HASH_SPEC,
         "records": records,
+        "tested_records": tested[:MAX_TESTED_RECORDS],
+        "tested_records_truncated": len(tested) > MAX_TESTED_RECORDS,
         "notes": notes,
         "tables": {"source": f"bank_core.db [{SOURCE_TABLE}]", "archive": f"bank_archive.db [{ARCHIVE_TABLE}]"},
     }
@@ -484,8 +581,7 @@ def evaluate_archival_placement(
 
 def _build_explanation(
     verdict: str,
-    retention: dict[str, Any],
-    cutoff: str,
+    retention_rules: list[dict[str, Any]],
     excs: list[dict[str, Any]],
     counts: dict[str, int],
     by_category: dict[str, int],
@@ -498,8 +594,9 @@ def _build_explanation(
     )
     base = (
         f"Tested {counts['source_total']} source and {counts['archive_total']} archive record(s) against "
-        f"the policy: archive records older than {retention['label']} (before {cutoff}), "
-        f"except {ex_text}. "
+        f"the policy: archive records "
+        + " or ".join(f"older than {r['label']} ({r['rule_id']}, before {r['cutoff']})" for r in retention_rules)
+        + f", except {ex_text}. "
     )
     if verdict == "PASS":
         msg = (
