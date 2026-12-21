@@ -30,6 +30,65 @@ interface RunsPageProps {
   onRefresh?: () => void;
 }
 
+// Vulnerability management control (CTL-VULN-001) runs have their own result model
+const isVulnRun = (r: RunItemDTO) => r.control_id.toLowerCase().includes('vuln');
+
+// Run columns shared by the Control Runs page and the dashboard's recent runs table
+export const RunSummaryHeaders: React.FC = () => (
+  <>
+    <th className="py-3 pl-4 pr-1.5 w-auto whitespace-nowrap">Run ID</th>
+    <th className="py-3 pl-1.5 pr-4 min-w-[300px]">Control ID</th>
+    <th className="py-3 px-3 w-[110px]">Status</th>
+    <th className="py-3 px-3 min-w-[200px]">Data Checked</th>
+    <th className="py-3 px-3 w-[180px] whitespace-nowrap">Started</th>
+  </>
+);
+
+export const RunSummaryCells: React.FC<{ run: RunItemDTO; controls?: ControlDefinitionDTO[] }> = ({ run: r, controls }) => {
+  const matchedCtrl = controls?.find((c) => c.control_id === r.control_id);
+  return (
+    <>
+      <td className="py-3 pl-4 pr-1.5 font-mono text-slate-800 font-semibold whitespace-nowrap">{r.run_id}</td>
+      <td className="py-3 pl-1.5 pr-4">
+        <div className={`font-mono font-bold break-words ${isVulnRun(r) ? 'text-blue-600' : 'text-emerald-700'}`}>{r.control_id}</div>
+        {matchedCtrl && (
+          <div className="text-[11px] text-slate-500 break-words whitespace-normal leading-snug mt-0.5" title={matchedCtrl.title}>
+            {matchedCtrl.title}
+          </div>
+        )}
+      </td>
+      <td className="py-3 px-3 whitespace-nowrap">
+        <StatusPill status={isVulnRun(r) && r.test_result ? r.test_result : r.status} />
+      </td>
+      <td className="py-3 px-3 text-slate-600 font-medium">
+        {isVulnRun(r) ? (
+          <div className="truncate max-w-[320px]" title="bank_core.db [db_vulnerabilities]">
+            bank_core.db [db_vulnerabilities]
+          </div>
+        ) : (
+          <div className="truncate max-w-[320px]" title={r.targets.join(', ') || 'Default'}>
+            {r.targets.join(', ') || 'Default'}
+          </div>
+        )}
+        {(r.policy_filename || r.policy_used?.filename) && (
+          <div className="text-[10px] text-slate-500 font-mono truncate max-w-[300px] flex items-center gap-1 mt-0.5" title={`${isVulnRun(r) ? 'Control document' : 'Policy'}: ${r.policy_filename || r.policy_used?.filename}`}>
+            <FileText className="w-2.5 h-2.5 text-blue-500 shrink-0" />
+            <span className="truncate">{r.policy_filename || r.policy_used?.filename}</span>
+          </div>
+        )}
+      </td>
+      <td className="py-3 px-3 text-slate-500 font-mono text-[11px] whitespace-nowrap">
+        <div>{new Date(r.started_at).toLocaleString()}</div>
+        {r.completed_at && (
+          <div className="text-[10px] text-slate-400">
+            Completed: {new Date(r.completed_at).toLocaleTimeString()}
+          </div>
+        )}
+      </td>
+    </>
+  );
+};
+
 export const RunsPage: React.FC<RunsPageProps> = ({
   runs,
   controls,
@@ -48,8 +107,6 @@ export const RunsPage: React.FC<RunsPageProps> = ({
   const [resumeStage, setResumeStage] = useState<'EVALUATED' | 'ARCHIVED' | 'VERIFIED' | 'APPROVED' | 'CLEANED' | 'COMPLETED' | undefined>(undefined);
   // Test (evaluation) runs are prefixed TEST- and reopen into the read-only result view
   const isEvaluationRun = (runId?: string | null) => Boolean(runId && runId.startsWith('TEST-'));
-  // Vulnerability management control (CTL-VULN-001) runs have their own result model
-  const isVulnRun = (r: RunItemDTO) => r.control_id.toLowerCase().includes('vuln');
 
   const getStageFromSteps = (
     steps: any[] = [],
@@ -220,18 +277,13 @@ export const RunsPage: React.FC<RunsPageProps> = ({
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
-                <th className="py-3 pl-4 pr-1.5 w-auto whitespace-nowrap">Run ID</th>
-                <th className="py-3 pl-1.5 pr-4 min-w-[300px]">Control ID</th>
-                <th className="py-3 px-3 w-[110px]">Status</th>
-                <th className="py-3 px-3 min-w-[200px]">Data Checked</th>
-                <th className="py-3 px-3 w-[180px] whitespace-nowrap">Started</th>
+                <RunSummaryHeaders />
                 <th className="py-3 px-4 w-[130px] text-right">Details</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {runs.map((r) => {
                 const isExpanded = selectedRunId === r.run_id;
-                const matchedCtrl = controls?.find((c) => c.control_id === r.control_id);
 
                 return (
                   <React.Fragment key={r.run_id}>
@@ -241,43 +293,7 @@ export const RunsPage: React.FC<RunsPageProps> = ({
                         isExpanded ? 'bg-blue-50/40 border-l-4 border-l-blue-600' : ''
                       }`}
                     >
-                      <td className="py-3 pl-4 pr-1.5 font-mono text-slate-800 font-semibold whitespace-nowrap">{r.run_id}</td>
-                      <td className="py-3 pl-1.5 pr-4">
-                        <div className={`font-mono font-bold break-words ${isVulnRun(r) ? 'text-blue-600' : 'text-emerald-700'}`}>{r.control_id}</div>
-                        {matchedCtrl && (
-                          <div className="text-[11px] text-slate-500 break-words whitespace-normal leading-snug mt-0.5" title={matchedCtrl.title}>
-                            {matchedCtrl.title}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <StatusPill status={isVulnRun(r) && r.test_result ? r.test_result : r.status} />
-                      </td>
-                      <td className="py-3 px-3 text-slate-600 font-medium">
-                        {isVulnRun(r) ? (
-                          <div className="truncate max-w-[320px]" title="bank_core.db [db_vulnerabilities]">
-                            bank_core.db [db_vulnerabilities]
-                          </div>
-                        ) : (
-                          <div className="truncate max-w-[320px]" title={r.targets.join(', ') || 'Default'}>
-                            {r.targets.join(', ') || 'Default'}
-                          </div>
-                        )}
-                        {(r.policy_filename || r.policy_used?.filename) && (
-                          <div className="text-[10px] text-slate-500 font-mono truncate max-w-[300px] flex items-center gap-1 mt-0.5" title={`${isVulnRun(r) ? 'Control document' : 'Policy'}: ${r.policy_filename || r.policy_used?.filename}`}>
-                            <FileText className="w-2.5 h-2.5 text-blue-500 shrink-0" />
-                            <span className="truncate">{r.policy_filename || r.policy_used?.filename}</span>
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-slate-500 font-mono text-[11px] whitespace-nowrap">
-                        <div>{new Date(r.started_at).toLocaleString()}</div>
-                        {r.completed_at && (
-                          <div className="text-[10px] text-slate-400">
-                            Completed: {new Date(r.completed_at).toLocaleTimeString()}
-                          </div>
-                        )}
-                      </td>
+                      <RunSummaryCells run={r} controls={controls} />
                       <td className="py-3 px-4 text-right whitespace-nowrap">
                         <div className="inline-flex items-center gap-2">
                           {isAuditor(currentUser) && r.status !== 'completed' && !isEvaluationRun(r.run_id) ? (

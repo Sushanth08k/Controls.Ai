@@ -58,7 +58,7 @@ class DefinitionRegistry:
             return {}
 
         loaded = {}
-        for yml_file in self.controls_dir.glob("*.yaml"):
+        for yml_file in sorted(self.controls_dir.glob("*.yaml")):  # glob order differs between Windows and Linux
             defn, defn_hash = self.load_definition_from_file(yml_file, approve_auto=approve_existing)
             loaded[defn.control_id] = defn
         return loaded

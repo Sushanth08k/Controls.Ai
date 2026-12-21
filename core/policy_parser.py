@@ -2,6 +2,8 @@ import logging
 import re
 from typing import Any
 
+from core.control_text import extract_thresholds, unwrap_lines
+
 logger = logging.getLogger(__name__)
 
 WORD_TO_NUM: dict[str, int] = {
@@ -656,11 +658,10 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
         or ("critical" in text_clean.lower() and "day" in text_clean.lower())
     )
     if is_vuln_sla:
-        crit_matches = re.findall(r"\bcritical\b[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-        high_matches = re.findall(r"\bhigh\b[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-        med_matches = re.findall(r"\bmedium\b[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-        low_matches = re.findall(r"\blow\b[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-        kev_matches = re.findall(r"(?:known\s+exploited\s+vulnerabilit(?:y|ies)|\bkev\b)[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
+        found = extract_thresholds(text_clean)
+        crit_matches, high_matches, med_matches, low_matches, kev_matches = (
+            found[k] for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "KEV")
+        )
 
         has_any_sla = bool(crit_matches or high_matches or med_matches or low_matches or kev_matches)
         if not has_any_sla:
@@ -687,7 +688,7 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
         ambiguities_list: list[dict[str, Any]] = []
         defaults_used: list[str] = []
 
-        def process_sev_matches(sev_label: str, matches: list[str], default_val: int) -> tuple[int, bool]:
+        def process_sev_matches(sev_label: str, matches: list[int], default_val: int) -> tuple[int, bool]:
             if not matches:
                 return default_val, False
             nums = [int(m) for m in matches]
@@ -697,7 +698,7 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
                     "ambiguity_id": f"AMB-{len(ambiguities_list) + 1:03d}",
                     "type": "CONFLICTING_SPECIFICATION",
                     "severity": "HIGH",
-                    "description": f"Conflicting rules for {sev_label} severity: found {', '.join(str(n)+'d' for n in unique_nums)}. Using {unique_nums[0]}d.",
+                    "description": f"Conflicting values for {sev_label}: found {', '.join(str(n)+'d' for n in unique_nums)}. Using {unique_nums[0]}d.",
                     "hedge_words": [],
                     "requires_human_review": True,
                     "status": "unconfirmed",
@@ -718,6 +719,25 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
                 ("LOW", low_found),
             ] if found
         ]
+
+        exc_days, exc_found = process_sev_matches("Exception expiry", found["EXCEPTION"], 90)
+        esc_days, esc_found = process_sev_matches("Escalation window", found["ESCALATION"], 1)
+        daily_days, daily_found = process_sev_matches("Daily scan window", found["DAILY_SCAN"], 1)
+        weekly_days, weekly_found = process_sev_matches("Weekly scan window", found["WEEKLY_SCAN"], 7)
+
+        # Anything the text does not state is reported, never silently assumed.
+        for label, is_found, value in (
+            ("KEV remediation SLA", kev_found, f"{kev_days} days"),
+            ("Exception expiry", exc_found, f"{exc_days} days"),
+            ("Escalation window", esc_found, f"{esc_days} business day"),
+            ("Daily scan window", daily_found, f"{daily_days} day"),
+            ("Weekly scan window", weekly_found, f"{weekly_days} days"),
+        ):
+            if not is_found:
+                defaults_used.append(f"{label} not found in the control text: using the default of {value}.")
+        for label, is_found in (("Critical", crit_found), ("High", high_found), ("Medium", med_found), ("Low", low_found)):
+            if not is_found:
+                defaults_used.append(f"{label} SLA not found in the control text: {label} vulnerabilities are not evaluated (unless KEV).")
 
         structured_rules = []
         if crit_found:
@@ -826,15 +846,8 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
         requires_rescan = False
 
         # Exception governance rule
-        exp_match = re.search(r"(?:exceptions?.*?expire|expire.*?exceptions?|exceptions?)[^\n\d]*?(\d+)\s*days?", text_clean, re.I)
-        if not exp_match:
-            exp_match = re.search(r"expire[^\n\d]*?(\d+)\s*days?", text_clean, re.I)
-        exc_days = int(exp_match.group(1)) if exp_match else 90
-
-        exc_m = bool(
-            re.search(r"exceptions?\s+require.*?compensating\s+control.*?expire.*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-            or ("exception" in text_clean.lower() and "compensating control" in text_clean.lower())
-            or ("exception" in text_clean.lower() and "expire" in text_clean.lower())
+        exc_m = bool(re.search(r"\b(?:exceptions?|waivers?)\b", text_clean, re.IGNORECASE)) and (
+            exc_found or bool(re.search(r"compensating\s+control|expir", text_clean, re.IGNORECASE))
         )
         exceptions_list: list[dict[str, Any]] = []
         if exc_m:
@@ -866,12 +879,9 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
                 "max_expiry_days": exc_days,
             })
 
-        # Escalation rule
         # Scan cadence: "Daily-scanned assets must have a successful scan within N days" (same for weekly)
-        daily_scan_m = re.search(r"\bdaily[^\n\d]*?scan[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-        weekly_scan_m = re.search(r"\bweekly[^\n\d]*?scan[^\n\d]*?(\d+)\s*days?", text_clean, re.IGNORECASE)
-        daily_scan_days = int(daily_scan_m.group(1)) if daily_scan_m else None
-        weekly_scan_days = int(weekly_scan_m.group(1)) if weekly_scan_m else None
+        daily_scan_days = daily_days if daily_found else None
+        weekly_scan_days = weekly_days if weekly_found else None
         if daily_scan_days is not None or weekly_scan_days is not None:
             scan_rule = {
                 "rule_id": "VULN-RULE-SCAN",
@@ -889,14 +899,8 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
             structured_rules.append({k: v for k, v in scan_rule.items() if k != "description"})
             rules_list.append(scan_rule)
 
-        esc_days_m = re.search(r"escalat[^\n\d]*?(\d+)\s*(?:business\s*)?days?", text_clean, re.IGNORECASE)
-        esc_days = int(esc_days_m.group(1)) if esc_days_m else 1
-
-        esc_m = bool(
-            re.search(r"(?:breach(?:es)?|sla\s+breach(?:es)?)[^\n\d]*?escalat[^\n\d]*?(?:manager|owner)[^\n\d]*?(\d+)\s*(?:business\s*)?days?", text_clean, re.IGNORECASE)
-            or ("escalat" in text_clean.lower() and "manager" in text_clean.lower())
-            or ("escalat" in text_clean.lower() and esc_days_m is not None)
-        )
+        # Escalation rule
+        esc_m = esc_found or bool(re.search(r"escalat[\s\S]*?manager", text_clean, re.IGNORECASE))
         if esc_m:
             structured_rules.append({
                 "rule_id": "VULN-RULE-ESCALATION",
@@ -924,7 +928,7 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
         ]
         if "ambiguities_list" not in locals():
             ambiguities_list: list[dict[str, Any]] = []
-        raw_lines = [s.strip() for s in re.split(r"[\n\r]+", text_clean) if s.strip()]
+        raw_lines = unwrap_lines(text_clean)
         for line in raw_lines:
             line_body = re.sub(r"^\d+[\.\)]\s*", "", line).strip()
             line_lower = line_body.lower()
@@ -956,7 +960,14 @@ def parse_policy_specification(text: str, default_archetype: str = "A") -> dict[
                     })
 
         citation = sentences[0] if sentences else text_clean[:120]
-        summary = f"Vulnerability remediation SLA: Critical ({crit_days}d), High ({high_days}d), Medium ({med_days}d)."
+        summary = "Vulnerability remediation SLA: " + ", ".join(
+            f"{label} ({days}d)"
+            for label, days, is_found in (
+                ("KEV", kev_days, kev_found), ("Critical", crit_days, crit_found), ("High", high_days, high_found),
+                ("Medium", med_days, med_found), ("Low", low_days, low_found),
+            )
+            if is_found
+        ) + "."
 
         # Target / Scope extraction
         # Actual vulnerability inventory / database_name values available in db_vulnerabilities

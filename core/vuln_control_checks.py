@@ -42,9 +42,9 @@ DEFAULT_PARAMETERS: dict[str, dict[str, Any]] = {
     "daily_scan_max_age_days": {"value": 1, "source": "Scan schedule: DAILY = at most 1 day since last successful scheduled scan"},
     "weekly_scan_max_age_days": {"value": 7, "source": "Scan schedule: WEEKLY = at most 7 days since last successful scheduled scan"},
     "monthly_scan_max_age_days": {"value": 31, "source": "Scan schedule: MONTHLY = at most 31 days since last successful scheduled scan"},
-    "escalation_business_days": {"value": 1, "source": "Policy clause 9: escalate SLA breaches to the asset owner's manager within 1 business day"},
+    "escalation_business_days": {"value": 1, "source": "Default (not in the control text): 1 business day"},
     "escalation_ack_business_days": {"value": 2, "source": "Default (policy silent): manager acknowledges escalation within 2 business days"},
-    "exception_max_days": {"value": 90, "source": "Policy clause 8: exceptions expire within 90 days"},
+    "exception_max_days": {"value": 90, "source": "Default (not in the control text): 90 days"},
 }
 
 ALL_SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
@@ -549,7 +549,7 @@ CHECKS: list[dict[str, Any]] = [
         "short_title": "Regular Scanning",
         "requirement": (
             "Every in-scope asset must have a successful scheduled vulnerability scan within its required "
-            "frequency (DAILY ≤ 1 day, WEEKLY ≤ 7 days). Failed or incomplete scans do not count, and gaps "
+            "frequency (DAILY ≤ {daily_scan_max_age_days} day(s), WEEKLY ≤ {weekly_scan_max_age_days} day(s)). Failed or incomplete scans do not count, and gaps "
             "between consecutive successful scans must not exceed the frequency."
         ),
         "sql": SQL_Q1_REGULAR_SCANNING,
@@ -794,7 +794,7 @@ def describe_parameters(params: dict[str, Any], rules: dict[str, Any] | None = N
         out.append({
             "name": key,
             "value": params.get(key),
-            "source": "Extracted from policy document" if from_policy else meta["source"],
+            "source": "Extracted from the control text" if from_policy else meta["source"],
         })
     return out
 
@@ -950,6 +950,14 @@ def _explain(check: dict[str, Any], status: str, rows: list[dict[str, Any]]) -> 
     return " ".join(parts)
 
 
+def _requirement_text(check: dict[str, Any], params: dict[str, Any]) -> str:
+    """Requirement wording with the thresholds this run was actually tested against."""
+    text = check["requirement"]
+    for key in ("daily_scan_max_age_days", "weekly_scan_max_age_days"):
+        text = text.replace("{" + key + "}", str(params.get(key)))
+    return text
+
+
 def run_check(conn: sqlite3.Connection, check_id: str, params: dict[str, Any]) -> dict[str, Any]:
     check = CHECKS_BY_ID[check_id]
     sql = check["sql"]
@@ -960,7 +968,7 @@ def run_check(conn: sqlite3.Connection, check_id: str, params: dict[str, Any]) -
         "key": check["key"],
         "title": check["title"],
         "short_title": check["short_title"],
-        "requirement": check["requirement"],
+        "requirement": _requirement_text(check, params),
         "sql": sql,
         "queries": list(CHECK_QUERIES[check_id]),
         "params": params,

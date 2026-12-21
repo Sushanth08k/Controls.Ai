@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { ControlDefinitionDTO, FindingDTO, GateItemDTO, RunItemDTO, UserSessionDTO } from '../../types';
-import { ArchetypeBadge } from '../../components/ArchetypeBadge';
-import { StatusPill } from '../../components/StatusPill';
+import { RunSummaryCells, RunSummaryHeaders } from '../runs/RunsPage';
 import { ArchivalExecutionModal } from '../library/ArchivalExecutionModal';
 import { VulnerabilityExecutionModal } from '../library/VulnerabilityExecutionModal';
 import { Plus, ArrowUpRight, Play, PlayCircle, Shield, Clock, RefreshCw, Eye, Target } from 'lucide-react';
@@ -217,9 +216,6 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
                     </span>
                     <h3 className="text-sm font-semibold text-slate-900">{c.title}</h3>
                   </div>
-                  <div className="shrink-0">
-                    <ArchetypeBadge archetype={c.archetype} />
-                  </div>
                 </div>
 
                 <div className="mt-3 mb-4 p-3 rounded-lg bg-emerald-50/50 border border-emerald-100/80 text-xs">
@@ -278,37 +274,21 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead>
-              <tr className="border-b border-slate-200 text-slate-500 font-medium">
-                <th className="py-2.5 pl-3 pr-1.5 font-semibold w-auto whitespace-nowrap">Run ID</th>
-                <th className="py-2.5 pl-1.5 pr-4 font-semibold min-w-[160px]">Control ID</th>
-                <th className="py-2.5 font-semibold">Testing Method</th>
-                <th className="py-2.5 font-semibold">Status</th>
-                <th className="py-2.5 font-semibold">Data Checked</th>
-                <th className="py-2.5 font-semibold">Started</th>
+              <tr className="border-b border-slate-200 bg-slate-50 text-slate-600 font-semibold">
+                <RunSummaryHeaders />
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {runs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-8 text-center text-slate-400">
+                  <td colSpan={5} className="py-8 text-center text-slate-400">
                     No control runs recorded yet. Click "Run" on any control above to start.
                   </td>
                 </tr>
               ) : (
                 runs.slice(0, 5).map((r) => (
                   <tr key={r.run_id} className="hover:bg-slate-50/50">
-                    <td className="py-3 pl-3 pr-1.5 font-mono text-slate-700 font-semibold whitespace-nowrap">{r.run_id}</td>
-                    <td className="py-3 pl-1.5 pr-4 font-mono text-emerald-800 font-semibold break-words whitespace-normal">{r.control_id}</td>
-                    <td className="py-3">
-                      <ArchetypeBadge archetype={r.archetype} />
-                    </td>
-                    <td className="py-3">
-                      <StatusPill status={r.status} />
-                    </td>
-                    <td className="py-3 text-slate-600">{r.targets.join(', ') || 'Default'}</td>
-                    <td className="py-3 text-slate-500 font-mono text-[11px]">
-                      {new Date(r.started_at).toLocaleTimeString()}
-                    </td>
+                    <RunSummaryCells run={r} controls={controls} />
                   </tr>
                 ))
               )}

@@ -223,7 +223,6 @@ export const ControlLibraryPage: React.FC<ControlLibraryPageProps> = ({
                       </span>
                       <h3 className="text-sm font-semibold text-slate-900">{c.title}</h3>
                     </div>
-                    <ArchetypeBadge archetype={c.archetype} />
                   </div>
 
                   <div className="mt-3 mb-4 p-3 rounded-lg bg-emerald-50/50 border border-emerald-100/80 text-xs">
