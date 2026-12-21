@@ -811,7 +811,7 @@ async def preview_database_and_records(req: PreviewRequest) -> dict[str, Any]:
                         for r_row in cur.fetchall():
                             eligible_ids.add(str(r_row[0]))
                     except Exception as e:
-                        pass
+                        logger.error("Selection SQL failed for %s; no records selected: %s\n%s", run_id, e, clean_q)
 
         # If selection SQL couldn't be parsed or returned 0, fall back to query_eligible_archival_records
         if not eligible_ids and not rules:
@@ -829,14 +829,20 @@ async def preview_database_and_records(req: PreviewRequest) -> dict[str, Any]:
         # Format sample records from real database query matching actual eligibility
         sample_records = []
         all_rows = get_live_table_rows("source_transactions", limit=100)
+        # Active investigations are only an exclusion when the policy says so.
+        policy_excludes_investigations = any(
+            str(ex.get("field", "")).lower() == "investigation_status"
+            or "investigation" in str(ex.get("reason", "") or ex.get("title", "")).lower()
+            for ex in exceptions
+        )
         for r in all_rows:
             is_hold = bool(r.get("legal_hold"))
             is_active_inv = (r.get("investigation_status") == "ACTIVE")
-            is_eligible = (r["transaction_id"] in eligible_ids) and not is_hold and not is_active_inv
+            is_eligible = (r["transaction_id"] in eligible_ids) and not is_hold
 
             if is_hold:
                 status = "EXCLUDED (Legal Hold)"
-            elif is_active_inv:
+            elif is_active_inv and policy_excludes_investigations and not is_eligible:
                 status = "EXCLUDED (Active Investigation)"
             elif is_eligible:
                 status = "ELIGIBLE"

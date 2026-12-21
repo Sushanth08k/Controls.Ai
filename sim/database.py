@@ -632,17 +632,24 @@ def execute_real_archive_copy(
     cur_core = conn_core.cursor()
     cur_arc = conn_arc.cursor()
 
-    if eligible_ids is not None and len(eligible_ids) > 0:
-        placeholders = ",".join("?" for _ in eligible_ids)
-        cur_core.execute(
-            f"""SELECT * FROM source_transactions 
-                WHERE transaction_id IN ({placeholders}) 
-                  AND (legal_hold = 0 OR legal_hold IS NULL) 
-                  AND (investigation_status != 'ACTIVE' OR investigation_status IS NULL)
-                ORDER BY transaction_date ASC""",
-            eligible_ids,
-        )
+    if eligible_ids is not None:
+        # Eligibility already came from the policy-driven selection SQL, so only the
+        # legal-hold guard is re-applied here (defense in depth). Other exclusions, such as
+        # active investigations, apply only when the policy lists them as exceptions.
+        # An empty selection copies nothing rather than falling back to a default cutoff.
+        if eligible_ids:
+            placeholders = ",".join("?" for _ in eligible_ids)
+            cur_core.execute(
+                f"""SELECT * FROM source_transactions
+                    WHERE transaction_id IN ({placeholders})
+                      AND (legal_hold = 0 OR legal_hold IS NULL)
+                    ORDER BY transaction_date ASC""",
+                list(eligible_ids),
+            )
+        else:
+            cur_core.execute("SELECT * FROM source_transactions WHERE 0")
     else:
+        # No policy selection available (legacy path): conservative built-in defaults.
         cur_core.execute(
             """SELECT * FROM source_transactions 
                WHERE transaction_date < ? 
